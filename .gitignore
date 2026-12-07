@@ -1,0 +1,4 @@
+node_modules/
+*.bak*
+*.bili-bak
+.DS_Store

@@ -1,0 +1,135 @@
+# pi-acp-delegate
+
+给 [pi coding agent](https://pi.dev) 的异步子代理派发扩展。主会话当"指挥官"，把调研 / 实现 / 评审这类边界清晰的工作交给干净上下文的子代理并行做，主会话只看结论。
+
+提供两个扩展：
+
+| 扩展 | 作用 |
+|---|---|
+| **acp-delegate** | `acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel` 三个工具；5 个内置角色；`/acp-fleet` 运行列表 |
+| **subagent-models** | `/submodel` 命令与 `subagent_models` 工具：按角色切换模型 / 思考等级 |
+
+工具名与参数和 billion-context 自带的 `acp_delegate` 一致，但**不含任何上下文压缩**——子代理是独立的 pi 进程，用它自己的原生压缩。写这个包的原因就是只想要那套子代理、不想要压缩。
+
+## 安装
+
+```bash
+pi install git:github.com/Nondirectional/pi-acp-delegate
+# 或者先用 -e 试一次，不写入配置
+pi -e git:github.com/Nondirectional/pi-acp-delegate
+```
+
+要求：pi ≥ 1.8（用到 `--mode json` 事件流、`sendMessage` 触发轮次、`appendUsage`）。升级用 `pi update --extensions`。
+
+安装后**重启 pi**。首次加载会把 5 个内置角色复制到 `~/.pi/agent/agents/`（已存在的文件不覆盖，那是你的定制）。
+
+### 验证
+
+```bash
+# 不调模型的自检（配置解析 / 角色发现 / 事件解析 / 通知去重 / 并发闸门），期望最后一行"全部通过"
+bash ~/.pi/agent/npm/node_modules/pi-acp-delegate/acp-delegate/scripts/selftest.sh
+
+# 真实派一次：-p 一次性模式下 acp_delegate 自动同步，直接回传子代理的回复
+pi -p 'Call acp_delegate with agent="researcher" and task="Run bash: echo HELLO; reply exactly: DONE". Report the result.'
+```
+
+## 用法
+
+```
+acp_delegate({ agent: "reviewer", task: "..." })          → 立即返回 runId，后台运行
+acp_delegate_wait({ runId: "del_xxx", timeout: 120000 })   → 阻塞到结束，取结果
+acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
+```
+
+- 默认异步：派发后立刻返回 runId；子代理结束时自动注入一条**完成通知**（只带结果文件路径，不带正文），模型需要细节就 `read` 那个路径。失败的通知带 `FAILED ⚠️` 头和错误摘录，不会静默。
+- `pi -p` / JSON / SDK 等一次性宿主下自动降级为同步，结果直接作为工具结果返回。
+- 结果三件套在 `$TMPDIR/acp-delegate/<runId>.{out,activity,session.jsonl}`：`.out` 是最终回复，`.activity` 是工具调用流水，`.session.jsonl` 供 `resumeFrom` 续跑。
+- `/acp-fleet`（或 `ctrl+alt+d`）看本会话所有 run；运行中任务在编辑器下方有 widget。
+
+### 角色
+
+| 角色 | 工具 | 用途 |
+|---|---|---|
+| `reviewer` | read, bash, grep, find, ls | 只读评审，结论带 file:line |
+| `researcher` | 同上 | 只读调研，梳理调用链 |
+| `planner` | 同上 | 分步执行计划 |
+| `oracle` | 同上 | 方案选型 / 排错思路 |
+| `worker` | pi 完整默认工具集 | 改代码、跑命令 |
+
+角色文件在 `~/.pi/agent/agents/<role>.md`：frontmatter 写 `name / description / tools / model / thinking`，正文是系统提示词。**项目级** `.pi/agents/<role>.md` 同名覆盖用户级。
+
+工具白名单是护栏不是安全边界——`bash` 理论上能写文件，角色提示词里明确禁止了，但别把它当沙箱。
+
+### 模型与思考等级
+
+优先级：本次调用的 `model` / `thinkingLevel` > 角色文件 frontmatter > 父会话当前模型（只继承模型，不继承 thinking）。
+
+内置角色模板**不写 `model:`**，子代理继承父会话模型；`thinking: max` 是默认。按角色改：
+
+```bash
+/submodel set bc:reviewer provider/model-id high     # 写 reviewer.md 的 frontmatter，下次派发即生效
+/submodel set bc:thinking medium                      # 5 个角色一起改
+/submodel list
+```
+
+`bc:` 这个前缀是历史命名（原来指向 billion-context 配置），现在就是"acp_delegate 角色"的意思。模型串支持 `provider/id:<thinking>` 后缀。
+
+### 运行约束（环境变量）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PI_ACP_DELEGATE_MAX_DEPTH` | 2 | 嵌套深度上限；子代理内再派到第 3 层会被拒绝 |
+| `PI_ACP_DELEGATE_SYNC_TIMEOUT_MINUTES` | 5 | 同步模式硬时限 |
+| `PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES` | 5 | 异步模式空闲看门狗（多久没输出就杀） |
+| `PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES` | 30 | 异步模式硬时限 |
+| `PI_ACP_DELEGATE_MAX_CONCURRENT` | 不限 | 同时运行的后台子代理上限，超出排队 |
+| `PI_ACP_DELEGATE_NOTIFY_IF_READ` | skip | 模型已 `read` 过结果文件就不补发通知；`always` 关闭此行为 |
+| `PI_ACP_DELEGATE_FLEET_SHORTCUT` | ctrl+alt+d | 空串 = 不注册快捷键 |
+| `PI_ACP_DELEGATE_NOTIFY_COALESCE_MS` | 300 | 多个 run 在窗口内完成 → 合并成一条通知 |
+
+时限类设 `0` = 关闭。非法值只告警并回退默认，不会让会话起不来。
+
+### 派发纪律（建议写进 AGENTS.md）
+
+- 任务必须**完整自包含**：子代理看不到主会话上下文，路径 / 目标 / 约束都要写全。
+- 禁止嵌套派发：在 task 里写明"不要再调用 acp_delegate / trellis_subagent"。扩展有深度上限兜底，但提示词是第一道防线。
+- 独立任务在同一条消息里并行派发；`wait` 是唯一取结果途径，没有"查状态"工具，不要轮询。
+- 大任务给足时限：读 10+ 文件的评审 20 分钟很正常，默认 30 分钟够；超了用 `timeoutMinutes` 放宽。
+
+## 与 billion-context 的关系
+
+无。本包不依赖 billion-context，也不要和它同时装——两者都注册 `acp_delegate`，pi 的扩展加载器对同名工具是**直接拒绝加载**，不是覆盖。如果那台机器装过 billion-context，先卸掉：
+
+```bash
+bili plugin remove pi          # 如果 bili 报 not installed，说明它只是 ~/.pi/agent/npm 里的孤儿依赖
+# 编辑 ~/.pi/agent/npm/package.json 去掉 billion-context 依赖，然后：
+pi update --extensions
+```
+
+## 已知限制
+
+- `resumeFrom` 只在该 run 的 `.session.jsonl` 已落盘时可用；被中途 cancel 在工具执行中的 run 可能没落盘（pi 的落盘时机决定，扩展改不了）。
+- usage 统计在 Anthropic 流式线路下可能双计（`message_update` 与 `message_end` 各带一份）；openai-completions 线路实测正常。若发现用量翻倍，改 `acp-delegate/events.ts` 只保留 `message_end` 那一路。
+- `/acp-fleet` 的 TUI overlay 依赖 pi 宿主提供 `@earendil-works/pi-tui`；拿不到时退化为纯文本提示。
+
+## 开发
+
+```
+acp-delegate/
+├── index.ts        装配：工具 / 命令 / 快捷键 / 事件钩子
+├── agents.ts       角色发现与 frontmatter 解析，内置角色安装
+├── config.ts       策略解析（env > 默认）、模型/思考解析、超时纠偏
+├── runner.ts       子进程生命周期、看门狗、并发闸门、终态判定
+├── events.ts       pi --mode json 事件流解析
+├── notify.ts       完成通知：合并投递、去重状态机、notifyIfRead、恢复提示
+├── fleet.ts        /acp-fleet 与 widget 文本
+├── agents/         内置角色模板
+└── scripts/        selftest.sh（纯函数自检）与 rpc-*.mjs（RPC 端到端）
+subagent-models/index.ts   /submodel
+```
+
+`scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume），需要能连到模型。
+
+## License
+
+MIT

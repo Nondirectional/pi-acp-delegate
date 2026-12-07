@@ -1,0 +1,424 @@
+/**
+ * acp-delegate — 主会话的异步子代理派发扩展
+ *
+ * 背景：主会话是"指挥官"，调研/实现/评审这类边界清晰的工作应该交给干净上下文的子代理并行做，
+ * 主会话只看结论。这样主会话上下文不被几万行代码阅读污染，也天然并行。
+ * 本扩展替代 billion-context 自带的 acp_delegate（那套把子代理和上下文压缩绑在一起，用户只想要前者），
+ * 三个工具名、参数 schema、运行语义与之保持一致，既有用法无需改动。
+ *
+ * 三个工具：
+ *   acp_delegate          派发。默认异步：立刻返回 runId，子代理后台跑，结束后注入完成通知。
+ *   acp_delegate_wait     阻塞等某个 run 结束并取结果（唯一的取结果途径，没有"查状态"工具）。
+ *   acp_delegate_cancel   取消运行中/排队中的 run。
+ *
+ * 上下文管理：子代理是独立的 pi 进程，用它自己的原生压缩；本扩展不做任何压缩。
+ *
+ * 文件布局见 design 文档；本文件只做装配。
+ */
+
+import { existsSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { isAbsolute, resolve } from "node:path";
+
+import { Type } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+import { discoverAgents, findAgent, formatAgentList, installBuiltinAgents, type AgentConfig } from "./agents.ts";
+import {
+  formatModelArg,
+  resolvePerCallTimeoutMs,
+  resolvePolicy,
+  resolveRunModel,
+  resolveWaitTimeoutMs,
+  THINKING_LEVELS,
+  type Policy,
+} from "./config.ts";
+import { DELEGATE_SYSTEM_NOTE, Notifier, alreadyDelivered, formatWaitBody } from "./notify.ts";
+import { Runner, type DelegateRun } from "./runner.ts";
+import { fleetSnapshot, widgetLines } from "./fleet.ts";
+
+// pi-tui 由 pi 宿主提供。用 createRequire 懒加载并容错：拿不到就退化为纯文本渲染，
+// 不能因为一个 UI 包让整个扩展加载失败。
+const require = createRequire(import.meta.url);
+let tui: { Text?: new (text: string, padX?: number, padY?: number) => unknown; truncateToWidth?: (s: string, w: number, ellipsis?: string) => string; matchesKey?: (data: string, key: string) => boolean } | null = null;
+function piTui() {
+  if (tui === null) {
+    try {
+      tui = require("@earendil-works/pi-tui");
+    } catch {
+      tui = {};
+    }
+  }
+  return tui;
+}
+
+const DEPTH_RE = /^\d+$/;
+
+/** 当前进程的嵌套深度：主会话 0，子代理里是父深度+1（由 runner 写进 env）。 */
+function currentDepth(): number {
+  const v = process.env.PI_ACP_DELEGATE_DEPTH;
+  return v && DEPTH_RE.test(v) ? Number(v) : 0;
+}
+
+/** 一次性宿主（print/json/SDK）没有"后台"可言，异步会自动降级为同步。 */
+function hostIsOneShot(mode: string | undefined): boolean {
+  if (process.env.PI_ACP_DELEGATE_FORCE_SYNC === "1") return true;
+  return mode !== "tui" && mode !== "rpc";
+}
+
+interface DelegateInput {
+  agent: string;
+  task?: string;
+  resumeFrom?: string;
+  cwd?: string;
+  model?: string;
+  thinkingLevel?: string;
+  async?: boolean;
+  showThinking?: boolean;
+  timeoutMinutes?: number;
+}
+
+type ToolRes = {
+  content: { type: "text"; text: string }[];
+  details?: unknown;
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } };
+};
+
+function text(s: string, details?: unknown): ToolRes {
+  return { content: [{ type: "text", text: s }], details };
+}
+
+function usageOf(run: DelegateRun): ToolRes["usage"] | undefined {
+  const u = run.state.usage;
+  return u.totalTokens > 0
+    ? { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, totalTokens: u.totalTokens, cost: u.cost }
+    : undefined;
+}
+
+/** 打开 /acp-fleet 的函数；命令与快捷键共用。 */
+type OpenFleet = (ctx: ExtensionContext) => Promise<void>;
+
+export default function (pi: ExtensionAPI) {
+  const policy: Policy = resolvePolicy();
+  const installed = installBuiltinAgents();
+  if (installed.length > 0) console.error(`[acp-delegate] 已安装内置角色到 ~/.pi/agent/agents/: ${installed.join(", ")}`);
+
+  // 通知管理器需要 runner，runner 的 onDone 又要通知——先用一个可变引用把它们接起来。
+  let notifier: Notifier | null = null;
+  const runner = new Runner(policy, {
+    onStart: () => updateWidget(),
+    onDone: (run) => {
+      updateWidget();
+      notifier?.enqueue(run);
+    },
+  });
+  notifier = new Notifier(pi, runner, policy);
+
+  // ── widget ─────────────────────────────────────────────────────────────
+  let widgetTimer: ReturnType<typeof setInterval> | null = null;
+  function updateWidget() {
+    if (runner.activeCount === 0 && runner.queuedCount === 0) {
+      if (widgetTimer) {
+        clearInterval(widgetTimer);
+        widgetTimer = null;
+      }
+      pi.setWidget?.("acp-delegate", undefined);
+      return;
+    }
+    pi.setWidget?.("acp-delegate", widgetLines(runner));
+  }
+  function ensureWidgetTimer() {
+    if (widgetTimer) return;
+    widgetTimer = setInterval(() => updateWidget(), 1000);
+    widgetTimer.unref?.();
+  }
+
+  // ── 角色缓存（2 秒内同 cwd 不重复扫目录） ─────────────────────────────
+  let agentsCache: { cwd: string; agents: AgentConfig[]; at: number } | null = null;
+  function agentsFor(cwd: string): AgentConfig[] {
+    const now = Date.now();
+    if (!agentsCache || agentsCache.cwd !== cwd || now - agentsCache.at > 2000) {
+      agentsCache = { cwd, agents: discoverAgents(cwd), at: now };
+    }
+    return agentsCache.agents;
+  }
+
+  // ── 工具实现 ───────────────────────────────────────────────────────────
+  function resolveCwd(input: DelegateInput, ctxCwd: string): string {
+    if (!input.cwd) return ctxCwd;
+    const p = isAbsolute(input.cwd) ? input.cwd : resolve(ctxCwd, input.cwd);
+    if (!existsSync(p) || !statSync(p).isDirectory()) throw new Error(`cwd 不是有效目录: ${p}`);
+    return p;
+  }
+
+  async function runDelegate(input: DelegateInput, ctx: ExtensionContext, signal?: AbortSignal): Promise<ToolRes> {
+    const depth = currentDepth();
+    if (depth + 1 > policy.maxDepth) {
+      return text(
+        `已拒绝：嵌套深度超限（当前 ${depth}，上限 ${policy.maxDepth}）。\n` +
+          (depth >= 1
+            ? "你是子代理，不应再派子代理。若任务过大，做完能做的部分并在汇报里说明「需要拆分」，由主会话决定。\n"
+            : ""),
+      );
+    }
+    const ctxCwd = ctx.cwd ?? process.cwd();
+    const agents = agentsFor(ctxCwd);
+    const role = findAgent(agents, input.agent);
+    if (!role) return text(`未知角色 "${input.agent}"。可用角色：\n${formatAgentList(agents)}`);
+
+    let task = (input.task ?? "").trim();
+    const resumeRun = input.resumeFrom ? runner.runs.get(input.resumeFrom) : undefined;
+    if (input.resumeFrom && !resumeRun) return text(`resumeFrom "${input.resumeFrom}" 不是本会话已知的 runId。`);
+    if (resumeRun && !task) task = resumeRun.task; // 续跑不给 task 就沿用原任务
+    if (!task) return text("task 不能为空。");
+
+    // 模型/思考：input > 角色文件 > 父会话。父模型从 ctx.model 拿（provider/id）。
+    const parentModel = ctx.model?.provider && ctx.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    const ms = resolveRunModel(input, { model: role.model, thinking: role.thinking }, parentModel);
+    const modelArg = formatModelArg(ms);
+    const oneShot = hostIsOneShot(ctx.mode);
+    const wantAsync = input.async !== false && !oneShot;
+    const timeoutMs = resolvePerCallTimeoutMs(
+      input.timeoutMinutes,
+      wantAsync ? policy.asyncTimeoutMs : policy.syncTimeoutMs,
+    );
+
+    // runId 与会话文件路径都由 Runner.create 统一生成（<outDir>/<runId>.session.jsonl），
+    // 保证两者永远一致；续跑时 resumeSessionFile 指向旧 run 的会话文件。
+    const run = runner.create(
+      {
+        agentName: role.name,
+        systemPrompt: role.systemPrompt,
+        tools: role.tools,
+        modelArg,
+        // 有模型串时 thinking 已拼进 --model；没有时单独传 --thinking（off 也要传，本机默认 max）
+        thinkingArg: modelArg ? undefined : ms.thinking,
+        cwd: resolveCwd(input, ctxCwd),
+        resumeSessionFile: resumeRun?.sessionFile,
+        depth: depth + 1,
+        childSync: oneShot,
+        sync: !wantAsync,
+      },
+      { task, resumedFrom: resumeRun?.runId, timeoutMs, parentSignal: signal },
+    );
+    ensureWidgetTimer();
+
+    if (wantAsync) {
+      return text(
+        `已派发 **${role.name}** (runId \`${run.runId}\`)，后台运行中。\n` +
+          `结果文件: ${run.outFile}\n` +
+          `不要轮询。需要结果时用 acp_delegate_wait({ runId: "${run.runId}" })，或等完成通知自动送达。\n` +
+          `看门狗: 空闲 ${policy.idleTimeoutMs ? Math.round(policy.idleTimeoutMs / 60000) + "m" : "关"} / 总时限 ${timeoutMs ? Math.round(timeoutMs / 60000) + "m" : "关"}。`,
+        { runId: run.runId, agent: role.name, async: true },
+      );
+    }
+
+    // 同步：父就在这等。
+    const done = await runner.wait(run, timeoutMs ?? 24 * 60 * 60_000);
+    return waitResult(done, timeoutMs ?? 0);
+  }
+
+  /** wait / 同步 delegate 共用的结果组装。justFinished=true 表示正文还没通过别的途径给过模型。 */
+  function waitResult(run: DelegateRun, waitedMs: number): ToolRes {
+    if (run.status === "running" || run.status === "queued") {
+      return text(
+        `${run.agent} (runId \`${run.runId}\`) 仍在${run.status === "queued" ? "排队" : "运行"}，等待 ${Math.round(waitedMs / 1000)}s 后超时。\n` +
+          `完成后会有通知；也可以再次 acp_delegate_wait。结果文件（部分输出）: ${run.outFile}`,
+        { runId: run.runId, status: run.status },
+      );
+    }
+    // 三个互斥标记任一为真都算"正文已到达模型"：通知注入过 / wait 取走过 / 模型自己 read 过。
+    // 漏掉 consumed 会让同一 runId 的第二次 wait 再吐一遍全文（reviewer 发现；之前的 RPC 测试
+    // 恰好因为另一次 flush 把它当 lost 带上才没暴露）。
+    if (run.injected || run.consumed || run.readSuppressed) {
+      return text(alreadyDelivered(run), { runId: run.runId, status: run.status });
+    }
+    run.consumed = true; // 正文由此结果交付；通知不再发
+    const res = text(formatWaitBody(run), { runId: run.runId, status: run.status });
+    const u = usageOf(run);
+    if (u) res.usage = u;
+    return res;
+  }
+
+  const ThinkingEnum = Type.Union(THINKING_LEVELS.map((t) => Type.Literal(t)));
+
+  pi.registerTool({
+    name: "acp_delegate",
+    label: "ACP Delegate",
+    description:
+      "把一个自包含的任务交给一个运行在干净上下文里的子代理。默认异步：立即返回 runId，" +
+      "完成后注入一条完成通知（只带结果文件路径）。用 acp_delegate_wait 取结果。\n\n角色清单：\n" +
+      formatAgentList(discoverAgents(process.cwd())),
+    promptSnippet:
+      "Use acp_delegate for delegation. Dispatch prompts must be fully self-contained (paths, goals, constraints) — the sub-agent cannot see this conversation.",
+    promptGuidelines: [
+      "Prefer acp_delegate with role researcher for read-only codebase exploration, reviewer for quality checks, worker for scoped implementation.",
+      "Independent tasks may be dispatched in parallel in the same message.",
+    ],
+    parameters: Type.Object({
+      agent: Type.String({ description: "角色名（见角色清单）" }),
+      task: Type.Optional(Type.String({ description: "完整、自包含的任务描述" })),
+      resumeFrom: Type.Optional(Type.String({ description: "续跑：已存在 run 的 runId" })),
+      cwd: Type.Optional(Type.String({ description: "子代理工作目录，默认当前目录" })),
+      model: Type.Optional(Type.String({ description: "覆盖角色默认模型，provider/id[:thinking]" })),
+      thinkingLevel: Type.Optional(ThinkingEnum),
+      async: Type.Optional(Type.Boolean({ description: "默认 true（一次性宿主自动降级同步）" })),
+      showThinking: Type.Optional(Type.Boolean({ description: "兼容字段，暂未使用" })),
+      timeoutMinutes: Type.Optional(Type.Number({ description: "本次硬时限（分钟），覆盖默认" })),
+    }),
+    async execute(_id, input: DelegateInput, signal, _onUpdate, ctx) {
+      return runDelegate(input, ctx ?? { cwd: process.cwd(), mode: process.env.PI_ACP_DELEGATE_FORCE_SYNC === "1" ? "print" : "tui", hasUI: false, ui: undefined as never }, signal);
+    },
+  });
+
+  pi.registerTool({
+    name: "acp_delegate_wait",
+    label: "ACP Delegate Wait",
+    description:
+      "阻塞直到指定 run 结束并返回其结果。没有状态查询工具——这是唯一的取结果途径。超时只返回超时信息，完成后仍有通知。",
+    promptSnippet: "Use acp_delegate_wait({ runId }) to block for a dispatched run's result. Do not poll.",
+    parameters: Type.Object({
+      runId: Type.String(),
+      timeout: Type.Optional(Type.Integer({ description: "最长等待毫秒；≤1000 视为秒" })),
+    }),
+    async execute(_id, input: { runId: string; timeout?: number }, signal) {
+      const run = runner.runs.get(input.runId);
+      if (!run) return text(`未知 runId "${input.runId}"（本会话没有这个 run）。`);
+      const ms = resolveWaitTimeoutMs(input.timeout);
+      if (run.status === "running" || run.status === "queued") {
+        // 父中止（Esc）时停止等待，但不杀子进程——用户可能只是想拿回控制权。
+        signal?.addEventListener("abort", () => run.waiter?.(), { once: true });
+      }
+      const done = await runner.wait(run, ms);
+      return waitResult(done, ms);
+    },
+  });
+
+  pi.registerTool({
+    name: "acp_delegate_cancel",
+    label: "ACP Delegate Cancel",
+    description: "取消运行中或排队中的 run。结果文件保留；若该 run 的会话文件已落盘，可用 acp_delegate({ resumeFrom }) 续跑。",
+    parameters: Type.Object({ runId: Type.String() }),
+    async execute(_id, input: { runId: string }) {
+      const before = runner.runs.get(input.runId);
+      if (!before) return text(`未知 runId "${input.runId}"。`);
+      const run = runner.cancel(input.runId)!;
+      updateWidget();
+      const res = text(
+        run.status === "cancelled" && before.status === "queued"
+          ? `已取消排队中的 **${run.agent}** (runId \`${run.runId}\`)。`
+          : `已发送终止信号给 **${run.agent}** (runId \`${run.runId}\`)；部分输出保留在 ${run.outFile}`,
+        { runId: run.runId },
+      );
+      const u = usageOf(run);
+      if (u) res.usage = u;
+      return res;
+    },
+  });
+
+  // ── 系统提示附录：让模型懂通知的规矩 ─────────────────────────────────
+  // 用 sections 而不是返回 systemPrompt：pi 会按 section 做 diff 与前缀缓存，
+  // 返回整段 systemPrompt 则每轮都是一次 cache miss（见 extensions.md before_agent_start）。
+  pi.on("before_agent_start", (event) => {
+    const opts = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
+    if (!opts) return;
+    opts.sections ??= {};
+    opts.sections["acp-delegate-notifications"] = DELEGATE_SYSTEM_NOTE;
+  });
+
+  // ── 通知在 TUI 里的渲染：去掉外层标签，状态行上色 ─────────────────────
+  pi.registerMessageRenderer("acp-delegate-notify", (message, _opts, theme) => {
+    const T = piTui().Text as new (t: string, x: number, y: number) => { render(w: number): unknown[] } | undefined;
+    const body = String(message.content)
+      .replace(/<\/?acp_delegate_notifications>/g, "")
+      .trim();
+    if (!T) {
+      return { render: () => body.split("\n") } as never;
+    }
+    const colored = body
+      .split("\n")
+      .map((l) =>
+        l.startsWith("[acp_delegate FAILED") ? theme.fg("error", l)
+        : l.startsWith("[acp_delegate") ? theme.fg("accent", l)
+        : l,
+      )
+      .join("\n");
+    return new T(colored, 1, 0) as never;
+  });
+
+  // ── /acp-fleet 与快捷键 ───────────────────────────────────────────────
+  const openFleet: OpenFleet = async (ctx) => {
+    const width = 100;
+    const snap = (sel: number) => fleetSnapshot(runner, sel, Date.now(), width);
+    if (ctx.mode !== "tui" || !ctx.hasUI) {
+      ctx.ui.notify?.(snap(0));
+      return;
+    }
+    await ctx.ui.custom(
+      async (t, theme, _kb, done) => {
+        const { matchesKey } = piTui() as { matchesKey?: (d: string, k: string) => boolean };
+        const T = piTui().Text as (new (s: string, x: number, y: number) => { render(w: number): unknown[] }) | undefined;
+        const tw = piTui().truncateToWidth ?? ((s: string, w: number) => (s.length > w ? s.slice(0, w - 1) + "…" : s));
+        if (!T) {
+          // pi-tui 拿不到（极端情况）：退化为纯文本，不能让 /acp-fleet 把宿主搞崩
+          ctx.ui.notify?.(snap(0));
+          done(undefined);
+          return { render: () => [] as unknown[], invalidate() {}, handleInput() {} };
+        }
+        let sel = 0;
+        let offset = 0;
+        const comp = {
+          render(w: number): unknown[] {
+            const n = Math.max(1, runner.runs.size);
+            sel = ((sel % n) + n) % n;
+            const lines = snap(sel).split("\n");
+            const innerW = Math.max(10, w - 4);
+            const border = (c: string) => theme.fg("border", c);
+            const h = Math.max(6, (t.terminal.rows ?? 40) - 5);
+            offset = Math.min(offset, Math.max(0, lines.length - h));
+            const body = lines.slice(offset, offset + h).map((l) => border("│ ") + tw(l, innerW) + border(" │"));
+            return [
+              border(`╭${"─".repeat(innerW + 1)}╮`),
+              border("│ ") + theme.fg("accent", tw(" acp-fleet  ↑↓ 选择 · Esc 关闭", innerW)) + border(" │"),
+              ...body,
+              border(`╰${"─".repeat(innerW + 1)}╯`),
+            ];
+          },
+          invalidate() {},
+          handleInput(data: string) {
+            const mk = matchesKey ?? (() => false);
+            if (mk(data, "escape") || mk(data, "ctrl+c") || data === "q") done(undefined);
+            else if (mk(data, "up") || data === "k") { sel -= 1; this.invalidate(); }
+            else if (mk(data, "down") || data === "j") { sel += 1; this.invalidate(); }
+            else if (mk(data, "pagedown")) offset += 10;
+            else if (mk(data, "pageup")) offset = Math.max(0, offset - 10);
+            t.requestRender();
+          },
+        };
+        return comp;
+      },
+      { overlay: true, overlayOptions: { anchor: "center", width: 100, maxHeight: 40 } },
+    );
+  };
+  pi.registerCommand("acp-fleet", { description: "查看本会话的子代理运行列表", handler: async (_args, ctx) => openFleet(ctx) });
+  if (policy.fleetShortcut) pi.registerShortcut(policy.fleetShortcut as never, { description: "打开 acp-fleet", handler: openFleet });
+
+  // ── 事件钩子 ───────────────────────────────────────────────────────────
+  pi.on("session_shutdown", () => {
+    notifier?.shutdown();
+    runner.shutdownAll();
+  });
+  // 模型 read/cat 结果文件 → 标记已读（notifyIfRead）
+  pi.on("tool_call", (event) => {
+    const ev = event as { toolName?: string; input?: Record<string, unknown> };
+    if (ev.toolName === "read" && typeof ev.input?.path === "string") notifier?.markRead(ev.input.path);
+    else if (ev.toolName === "bash" && typeof ev.input?.command === "string") notifier?.markReadByCommand(ev.input.command);
+  });
+  // 子代理 usage 交给 pi 计入会话统计（footer / /session）
+  pi.on("tool_result", (event) => {
+    const ev = event as { toolName?: string; usage?: ToolRes["usage"] };
+    if ((ev.toolName === "acp_delegate" || ev.toolName === "acp_delegate_wait" || ev.toolName === "acp_delegate_cancel") && ev.usage) {
+      pi.appendUsage?.({ kind: "subagent", note: ev.toolName, usage: ev.usage } as never);
+    }
+  });
+}

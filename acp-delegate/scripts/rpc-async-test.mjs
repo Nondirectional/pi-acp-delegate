@@ -1,0 +1,95 @@
+/**
+ * rpc-async-test.mjs — 用 pi 的 RPC 模式验证异步链路
+ *
+ * 做什么：起一个 pi --mode rpc 子进程，发一条"派发后立刻停"的提示，然后持续读事件直到：
+ *   ① 看到工具结果里返回 runId（异步派发成功，父没有阻塞）
+ *   ② 看到父模型回复 DISPATCHED（第一轮结束）
+ *   ③ 看到一条 customType=acp-delegate-notify 的消息（完成通知注入）
+ *   ④ 看到由通知触发的第二轮 assistant 回复（triggerTurn 生效）
+ * 任何一步超时都算失败并打印已收到的事件。
+ *
+ * 用法：node scripts/rpc-async-test.mjs [role] [task]
+ */
+import { spawn } from "node:child_process";
+import { mkdirSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+
+// 扩展目录 = 本脚本的上一级：裸目录（~/.pi/agent/extensions/acp-delegate）和包内（<pkg>/acp-delegate）都能跑
+const EXT = process.env.ACP_DELEGATE_EXT ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const role = process.argv[2] ?? "oracle";
+const task = process.argv[3] ?? "Run bash: echo ASYNC_OK; then reply with exactly: ORACLE_DONE";
+const cwd = "/tmp/acpdlg-load/rpc";
+rmSync(cwd, { recursive: true, force: true });
+mkdirSync(cwd, { recursive: true });
+
+const ext = EXT;
+const child = spawn(
+  "pi",
+  ["-ne", "-e", ext, "--no-skills", "--no-prompt-templates", "--mode", "rpc", "--model", "magpie/group/light-models:low"],
+  { cwd, stdio: ["pipe", "pipe", "pipe"] },
+);
+let stderr = "";
+child.stderr.on("data", (d) => (stderr += d.toString()));
+
+const seen = { toolResult: null, dispatched: false, notify: null, secondTurn: false, turns: 0 };
+const t0 = Date.now();
+const limit = 240_000;
+
+child.stdout.on("data", (d) => {
+  for (const raw of d.toString().split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e.type === "message_end") {
+      const m = e.message;
+      if (m.role === "assistant") {
+        seen.turns += 1;
+        const txt = (m.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
+        const calls = (m.content ?? []).filter((c) => c.type === "toolCall");
+        console.log(`[${Date.now() - t0}ms] assistant turn#${seen.turns}: ${JSON.stringify(txt.slice(0, 120))}${calls.length ? ` toolCalls=${calls.map((c) => c.name).join(",")}` : ""}`);
+        if (/DISPATCHED/.test(txt)) seen.dispatched = true;
+        if (seen.notify && seen.turns >= 2) seen.secondTurn = true;
+      } else if (m.role === "toolResult") {
+        const txt = (m.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
+        console.log(`[${Date.now() - t0}ms] toolResult: ${JSON.stringify(txt.slice(0, 160))}`);
+        if (/runId `del_/.test(txt) && /后台运行中/.test(txt)) seen.toolResult = txt;
+      } else if (m.role === "custom") {
+        console.log(`[${Date.now() - t0}ms] custom(${m.customType}): ${JSON.stringify(String(m.content).slice(0, 220))}`);
+        if (m.customType === "acp-delegate-notify") seen.notify = m;
+      } else if (m.role === "user") {
+        console.log(`[${Date.now() - t0}ms] user: ${JSON.stringify(String(m.content?.[0]?.text ?? "").slice(0, 80))}`);
+      }
+    } else if (e.type === "agent_end" || e.type === "agent_settled") {
+      console.log(`[${Date.now() - t0}ms] ${e.type}`);
+    }
+  }
+});
+
+const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
+send({ type: "open", cwd });
+send({ type: "set_model", provider: "magpie", modelId: "group/light-models" });
+send({
+  type: "prompt",
+  message: `Call acp_delegate exactly once with agent="${role}" and task=${JSON.stringify(task)}. Do NOT call acp_delegate_wait. After the tool returns a runId, reply with exactly one line: DISPATCHED and stop.`,
+});
+
+const timer = setTimeout(() => finish("TIMEOUT"), limit);
+function finish(why) {
+  clearTimeout(timer);
+  const ok = seen.toolResult && seen.dispatched && seen.notify && seen.secondTurn;
+  console.log("\n==== 结果 ====");
+  console.log("① 异步立即返回 runId:", !!seen.toolResult);
+  console.log("② 第一轮 DISPATCHED:", seen.dispatched);
+  console.log("③ 完成通知注入:", !!seen.notify);
+  console.log("④ 通知触发第二轮:", seen.secondTurn);
+  if (stderr.trim()) console.log("stderr:\n" + stderr.trim());
+  console.log(ok ? "PASS" : `FAIL (${why})`);
+  child.kill("SIGTERM");
+  process.exit(ok ? 0 : 1);
+}
+// 第二轮结束（agent_settled 且已满足 ④）即收工
+const poll = setInterval(() => {
+  if (seen.secondTurn) { clearInterval(poll); setTimeout(() => finish("done"), 1500); }
+}, 500);

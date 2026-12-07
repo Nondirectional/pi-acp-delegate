@@ -1,0 +1,39 @@
+{
+  "name": "pi-acp-delegate",
+  "version": "0.1.0",
+  "description": "acp_delegate 异步子代理派发扩展（reviewer/researcher/worker/planner/oracle）+ /submodel 角色模型切换，替代 billion-context 的子代理部分而不带上下文压缩",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "subagent",
+    "delegation",
+    "acp_delegate"
+  ],
+  "pi": {
+    "extensions": [
+      "./acp-delegate/index.ts",
+      "./subagent-models/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nondirectional/pi-acp-delegate.git"
+  },
+  "files": [
+    "acp-delegate",
+    "subagent-models",
+    "README.md",
+    "LICENSE"
+  ]
+}
