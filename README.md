@@ -9,7 +9,7 @@
 | **acp-delegate** | `acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel` 三个工具；5 个内置角色；`/acp-fleet` 运行列表 |
 | **subagent-models** | `/submodel` 命令与 `subagent_models` 工具：按角色切换模型 / 思考等级 |
 
-工具名与参数和 billion-context 自带的 `acp_delegate` 一致，但**不含任何上下文压缩**——子代理是独立的 pi 进程，用它自己的原生压缩。写这个包的原因就是只想要那套子代理、不想要压缩。
+工具名与参数沿袭自本包的前身方案（一个把异步子代理和上下文压缩捆在一起的 pi 扩展）自带的 `acp_delegate`，但**不含任何上下文压缩**——子代理是独立的 pi 进程，用它自己的原生压缩。写这个包的原因就是只想要那套子代理、不想要压缩。
 
 ## 安装
 
@@ -72,7 +72,7 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 /submodel list
 ```
 
-`bc:` 这个前缀是历史命名（原来指向 billion-context 配置），现在就是"acp_delegate 角色"的意思。模型串支持 `provider/id:<thinking>` 后缀。
+`bc:` 这个前缀是历史命名（沿袭自前身方案的配置命名），现在就是"acp_delegate 角色"的意思。模型串支持 `provider/id:<thinking>` 后缀。
 
 ### 运行约束（环境变量）
 
@@ -96,14 +96,22 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 - 独立任务在同一条消息里并行派发；`wait` 是唯一取结果途径，没有"查状态"工具，不要轮询。
 - 大任务给足时限：读 10+ 文件的评审 20 分钟很正常，默认 30 分钟够；超了用 `timeoutMinutes` 放宽。
 
-## 与 billion-context 的关系
+## 同名工具冲突（装前必读）
 
-无。本包不依赖 billion-context，也不要和它同时装——两者都注册 `acp_delegate`，pi 的扩展加载器对同名工具是**直接拒绝加载**，不是覆盖。如果那台机器装过 billion-context，先卸掉：
+本包不依赖任何上下文压缩方案，但**不要和它的前身方案（npm 包 `billion-context`）同时装**——两者都注册 `acp_delegate`，pi 的扩展加载器对同名工具是**直接拒绝加载**，不是覆盖。
+
+装本包前，先在那台机器上把它卸干净：
 
 ```bash
-bili plugin remove pi          # 如果 bili 报 not installed，说明它只是 ~/.pi/agent/npm 里的孤儿依赖
-# 编辑 ~/.pi/agent/npm/package.json 去掉 billion-context 依赖，然后：
+# 1) pi 扩展依赖：从 ~/.pi/agent/npm/package.json 删掉 billion-context，然后 reconcile
 pi update --extensions
+ls ~/.pi/agent/npm/node_modules | grep -i billion      # 期望：无输出
+
+# 2) 全局 CLI 与数据目录（装过才有；会一并清掉会话数据与它的 MITM 根 CA）
+npm --prefix ~/.local uninstall -g billion-context
+rm -rf ~/.local/bin/bili ~/.local/bin/bili-proxy \
+       ~/.config/billion-context ~/.cache/billion-context \
+       ~/.local/state/billion-context ~/.local/share/billion-context
 ```
 
 ## 已知限制

@@ -103,7 +103,7 @@ export const KILL_GRACE_MS = 1500;
 const STDERR_KEEP = 32 * 1024;
 const ACTIVITY_HEADER_MAX = 200;
 
-/** 所有 run 的落盘目录。固定在 $TMPDIR/acp-delegate，与 billion-context 同路径，老习惯不变。 */
+/** 所有 run 的落盘目录。固定在 $TMPDIR/acp-delegate，沿用前身方案的路径，老习惯不变。 */
 export function outDir(): string {
   return join(tmpdir(), "acp-delegate");
 }

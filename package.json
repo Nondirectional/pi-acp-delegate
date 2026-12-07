@@ -1,7 +1,7 @@
 {
   "name": "pi-acp-delegate",
   "version": "0.1.0",
-  "description": "acp_delegate 异步子代理派发扩展（reviewer/researcher/worker/planner/oracle）+ /submodel 角色模型切换，替代 billion-context 的子代理部分而不带上下文压缩",
+  "description": "acp_delegate 异步子代理派发扩展（reviewer/researcher/worker/planner/oracle）+ /submodel 角色模型切换：只做子代理派发，不含任何上下文压缩",
   "type": "module",
   "license": "MIT",
   "keywords": [

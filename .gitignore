@@ -2,3 +2,6 @@ node_modules/
 *.bak*
 *.bili-bak
 .DS_Store
+
+# /loop 扩展的运行时锁，不该进仓库
+.pi-loop.json.lock
