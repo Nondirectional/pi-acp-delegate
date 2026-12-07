@@ -26,8 +26,11 @@ pi -e git:github.com/Nondirectional/pi-acp-delegate
 ### 验证
 
 ```bash
-# 不调模型的自检（配置解析 / 角色发现 / 事件解析 / 通知去重 / 并发闸门），期望最后一行"全部通过"
+# 不调模型的自检（配置解析 / 角色发现 / 事件解析 / 通知去重 / 并发闸门 / widget 布局），期望最后一行"全部通过"
 bash ~/.pi/agent/npm/node_modules/pi-acp-delegate/acp-delegate/scripts/selftest.sh
+
+# 真 TUI 冒烟（伪终端里起 pi，验 widget 位置/着色与 /acp-fleet overlay），需要能连到模型
+bash ~/.pi/agent/npm/node_modules/pi-acp-delegate/acp-delegate/scripts/tui-widget-smoke.sh
 
 # 真实派一次：-p 一次性模式下 acp_delegate 自动同步，直接回传子代理的回复
 pi -p 'Call acp_delegate with agent="researcher" and task="Run bash: echo HELLO; reply exactly: DONE". Report the result.'
@@ -44,7 +47,7 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 - 默认异步：派发后立刻返回 runId；子代理结束时自动注入一条**完成通知**（只带结果文件路径，不带正文），模型需要细节就 `read` 那个路径。失败的通知带 `FAILED ⚠️` 头和错误摘录，不会静默。
 - `pi -p` / JSON / SDK 等一次性宿主下自动降级为同步，结果直接作为工具结果返回。
 - 结果三件套在 `$TMPDIR/acp-delegate/<runId>.{out,activity,session.jsonl}`：`.out` 是最终回复，`.activity` 是工具调用流水，`.session.jsonl` 供 `resumeFrom` 续跑。
-- `/acp-fleet`（或 `ctrl+alt+d`）看本会话所有 run；运行中任务在编辑器下方有 widget。
+- `/acp-fleet`（或 `ctrl+alt+d`）看本会话所有 run。运行中任务在**编辑器下方、状态栏上方**有一块 widget，一行一个：`角色 · 工作时长 · 任务标题 · 最近活动`，时长每秒走，活动随子代理的工具调用即时变；超过 6 个折叠成一行提示。
 
 ### 角色
 
@@ -118,7 +121,8 @@ rm -rf ~/.local/bin/bili ~/.local/bin/bili-proxy \
 
 - `resumeFrom` 只在该 run 的 `.session.jsonl` 已落盘时可用；被中途 cancel 在工具执行中的 run 可能没落盘（pi 的落盘时机决定，扩展改不了）。
 - usage 统计在 Anthropic 流式线路下可能双计（`message_update` 与 `message_end` 各带一份）；openai-completions 线路实测正常。若发现用量翻倍，改 `acp-delegate/events.ts` 只保留 `message_end` 那一路。
-- `/acp-fleet` 的 TUI overlay 依赖 pi 宿主提供 `@earendil-works/pi-tui`；拿不到时退化为纯文本提示。
+- `/acp-fleet` 的 TUI overlay 与 widget 的着色依赖 pi 宿主提供 `@earendil-works/pi-tui`（以 ESM 别名注入，扩展用动态 `import()` 取）；拿不到时分别退化为纯文本提示和无色字符串 widget。
+- widget 的"状态栏下方"指编辑器之下、状态栏之上——pi 的 footer 是内置组件，扩展只能整体替换（`setFooter`），不值得为它顶掉 pwd / token / 模型那一行。
 
 ## 开发
 
@@ -130,13 +134,14 @@ acp-delegate/
 ├── runner.ts       子进程生命周期、看门狗、并发闸门、终态判定
 ├── events.ts       pi --mode json 事件流解析
 ├── notify.ts       完成通知：合并投递、去重状态机、notifyIfRead、恢复提示
-├── fleet.ts        /acp-fleet 与 widget 文本
+├── fleet.ts        /acp-fleet 与 widget：列布局（按可见宽度截断、窄屏让位）与纯文本行
 ├── agents/         内置角色模板
-└── scripts/        selftest.sh（纯函数自检）与 rpc-*.mjs（RPC 端到端）
+└── scripts/        selftest.sh（纯函数自检）、rpc-*.mjs（RPC 端到端）、tui-widget-smoke.sh（真 TUI 渲染流冒烟）
 subagent-models/index.ts   /submodel
 ```
 
-`scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume），需要能连到模型。
+`scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume / widget 内容），需要能连到模型。
+`scripts/tui-widget-smoke.sh` 用 `script(1)` 起真正的 TUI 并抓 `PI_TUI_WRITE_LOG`，验 RPC 验不到的组件路径：位置、三种主题色、`/acp-fleet` overlay 能打开。
 
 ## License
 

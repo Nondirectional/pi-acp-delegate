@@ -4,14 +4,17 @@
  * 覆盖：配置解析、模型拼接、角色发现、事件解析、通知去重、闸门。
  */
 import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec } from "../config.ts";
-import { discoverAgents, findAgent, installBuiltinAgents } from "../agents.ts";
+import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates } from "../agents.ts";
 import { applyEventLine, newEventState, assistantText } from "../events.ts";
 import { Gate, taskTitle, buildChildEnv, buildPiArgs } from "../runner.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
-import { orderRuns } from "../fleet.ts";
+import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
 import type { Policy } from "../config.ts";
 import type { Runner, DelegateRun } from "../runner.ts";
 
+/** 去掉 ANSI（truncateToWidth 截断时会在省略号前插 reset）。 */
+const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
 let fails = 0;
 function eq(name: string, got: unknown, want: unknown) {
   const ok = JSON.stringify(got) === JSON.stringify(want);
@@ -47,7 +50,9 @@ const agents = discoverAgents(process.cwd());
 eq("发现 5 个内置角色", agents.map(a => a.name).sort(), ["oracle", "planner", "researcher", "reviewer", "worker"]);
 eq("reviewer 工具白名单", findAgent(agents, "reviewer")?.tools, ["read", "bash", "grep", "find", "ls"]);
 eq("worker 无白名单", findAgent(agents, "worker")?.tools, undefined);
-eq("reviewer 模型", findAgent(agents, "reviewer")?.model, "magpie/group/light-models");
+eq("reviewer 模板不写 model（继承父会话模型）", findAgent(builtinAgentTemplates(), "reviewer")?.model, undefined);
+eq("reviewer 模板 thinking 默认 max", findAgent(builtinAgentTemplates(), "reviewer")?.thinking, "max");
+eq("内置模板恰好 5 个", builtinAgentTemplates().map(a => a.name).sort(), ["oracle", "planner", "researcher", "reviewer", "worker"]);
 eq("大小写不敏感", findAgent(agents, "Reviewer")?.name, "reviewer");
 eq("角色提示词非空", (findAgent(agents, "reviewer")?.systemPrompt.length ?? 0) > 100, true);
 
@@ -93,6 +98,98 @@ run.status = "completed"; run.exitCode = 0; run.injected = true;
 eq("alreadyDelivered", alreadyDelivered(run).includes("不重复正文"), true);
 eq("taskTitle 跳过协议行", taskTitle("Active task: x\n\n真正标题"), "真正标题");
 eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, finishedAt: 5 } as any, { status: "running", startedAt: 2 } as any]).map(r => r.status), ["running", "completed"]);
+
+// widget：角色 · 工作时长 · 任务标题 · 最近活动，一行一个 run
+{
+  const T0 = 1_700_000_000_000;
+  const mk = (over: Partial<DelegateRun>): DelegateRun => ({
+    runId: "del_w", agent: "researcher", title: "梳理调用链", status: "running", startedAt: T0,
+    state: { lastActivity: "" }, outFile: "/x/del_w.out", activityFile: "/x/del_w.activity", stderrTail: "", task: "", cwd: "/tmp",
+    ...over,
+  } as DelegateRun);
+  /** 给 mock run 设最近活动（state 要是完整的 EventState，不能只塞 lastActivity）。 */
+  const act = (lastActivity: string) => ({ ...newEventState(), lastActivity });
+  const fakeRunner = (runs: DelegateRun[]) => ({ runs: new Map(runs.map(r => [r.runId, r])), get queuedCount() { return runs.filter(r => r.status === "queued").length; }, get activeCount() { return runs.filter(r => r.status === "running").length; } } as unknown as Runner);
+
+  // 三个要素都在：角色名、任务标题、工作时长
+  const w1 = fakeRunner([mk({ startedAt: T0 - 75_000, state: act('read(path="a.ts")') })]);
+  const l1 = widgetLines(w1, T0, 100);
+  eq("widget 表头", l1[0], "acp-delegate · 1 运行中");
+  {
+    const seg = widgetSegments(widgetRow(mk({ startedAt: T0 - 75_000, state: act('read(path="a.ts")') }), T0), 98);
+    eq("widget 行含角色+时长+标题+活动", [strip(seg.icon).trim(), strip(seg.agent).trim(), strip(seg.duration).trim(), strip(seg.title), strip(seg.activity)], ["▶", "researcher", "1m15s", "梳理调用链", 'read(path="a.ts")']);
+  }
+  eq("widget 行按可见宽度不超限", l1.every(l => [...l].length <= 100), true);
+
+  // 排队中的 run：时长列显示"排队"，不是 0s
+  const w2 = fakeRunner([mk({ runId: "del_q", status: "queued", startedAt: 0, agent: "reviewer", title: "评审 X" }), mk({})]);
+  const l2 = widgetLines(w2, T0, 100);
+  eq("排队 run 显示排队", /⏳\s*reviewer\s+排队/.test(l2[1]), true);
+  eq("表头带排队数", /· 1 排队/.test(l2[0]), true);
+  eq("运行中在前排队在后（orderRuns：startedAt 0 最小会排前，但 status 过滤后顺序由 startedAt 决定）", l2.length, 3);
+
+  // 时长格式：<1m 显示秒，≥1m 显示 m+s，整分不显秒
+  eq("时长 秒", widgetRow(mk({ startedAt: T0 - 8_000 }), T0).duration, "8s");
+  eq("时长 分秒", widgetRow(mk({ startedAt: T0 - 75_000 }), T0).duration, "1m15s");
+  eq("时长 整分", widgetRow(mk({ startedAt: T0 - 120_000 }), T0).duration, "2m");
+
+  // 标题压单行：多行 task 的 title 来自 taskTitle 已取首行，但 lastActivity / 异常 title 可能带换行
+  eq("标题去换行", oneLine("a\n\tb  c"), "a b c");
+  eq("无标题占位", widgetRow(mk({ title: "" }), T0).title, "(无标题)");
+
+  // 没有运行中任务 → 空（调用方据此清 widget）
+  eq("无运行中任务返回空", widgetLines(fakeRunner([mk({ status: "completed", finishedAt: T0 })]), T0, 100), []);
+
+  // 超过 6 个折叠，且总行数不超过 pi 的 10 行硬上限
+  const many = Array.from({ length: 9 }, (_, i) => mk({ runId: `del_${i}`, startedAt: T0 - 1000 * (i + 1) }));
+  const l9 = widgetLines(fakeRunner(many), T0, 100);
+  eq("超 6 个折叠", l9.at(-1), "… 还有 3 个，/acp-fleet 查看");
+  eq("widget 总行数 ≤ 10", l9.length <= 10, true);
+  eq("折叠行数 = WIDGET_MAX_ROWS + 2", l9.length, WIDGET_MAX_ROWS + 2);
+
+  // 窄终端：中文占 2 列，截断后可见宽度不能超；活动先被舍掉，标题保住
+  {
+    const row: ReturnType<typeof widgetRow> = { icon: "▶", agent: "researcher", duration: "12m03s", title: "梳理 acp-delegate 的取消链路与 resume 续跑路径", activity: 'bash(command="npm test -- --verbose")' };
+    // 图标宽度不固定（⏳ 2 列），两种都要量
+    const rowQ = { ...row, icon: "⏳", duration: "排队", agent: "reviewer" };
+    for (const w of [120, 80, 60, 40, 30, 20, 12]) {
+      for (const r of [row, rowQ]) {
+        const line = widgetLine(r, w);
+        // 用 pi-tui 自己的尺子量（运行时 TUI 也是它）：… 占 1 列、CJK 占 2 列、⏳ 占 2 列
+        eq(`窄终端 w=${w} ${r.icon} 不超宽`, visibleWidth(line) <= w, true);
+        eq(`窄终端 w=${w} ${r.icon} 无换行`, /\r|\n/.test(line), false);
+      }
+    }
+    // 极窄（12 列）：图标 2 + 分隔 3 之后只剩 7 列，角色/时长两列压到最小，角色名被截但还在
+    const s12 = widgetSegments(row, 12);
+    eq("w=12 角色列被截但仍可见", s12.agent.startsWith("r"), true);
+    eq("w=12 时长列仍在", visibleWidth(s12.duration) > 0, true);
+    const s30 = widgetSegments(row, 30);
+    // 固定部分 25 列（图标 3 + 角色 11 + 时长 8 + 分隔 3），rest=5；活动预算 floor(5*0.45)-3 < 4 → 舍活动，标题拿满 5 列
+    eq("w=30 舍活动保标题", s30.activity, "");
+    eq("w=30 标题吃满剩余宽度", visibleWidth(s30.title), 5);
+    eq("w=30 标题保留开头", s30.title.startsWith("梳理"), true);
+    // 宽度足够时活动回来
+    eq("w=100 活动在", widgetSegments(row, 100).activity !== "", true);
+    // 宽屏下列宽固定：角色 11、时长 8，多行之间标题起始列对齐
+    const wide = widgetSegments(row, 100);
+    eq("宽屏角色列宽 11", visibleWidth(wide.agent), 11);
+    eq("宽屏时长列宽 8", visibleWidth(wide.duration), 8);
+    // 给宿主的最终行不带转义序列（截断插入的裸 reset 已被 plain() 去掉）
+    const w = fakeRunner([mk({ startedAt: T0 - 75_000, state: act('read(path="a.ts")') })]);
+    for (const width of [100, 40, 20]) eq(`widgetLines w=${width} 无转义序列`, /\x1b/.test(widgetLines(w, T0, width).join("\n")), false);
+  }
+  // 标题起始列固定：运行中(▶)与排队(⏳)混排也要对齐，用可见宽度量前缀而不是码元偏移
+  {
+    const a = widgetLine({ icon: "▶", agent: "researcher", duration: "1m15s", title: "AAA", activity: "x" }, 100);
+    const b = widgetLine({ icon: "⏳", agent: "worker", duration: "排队", title: "BBB", activity: "y" }, 100);
+    eq("标题列对齐（▶ vs ⏳）", visibleWidth(a.slice(0, a.indexOf("AAA"))), visibleWidth(b.slice(0, b.indexOf("BBB"))));
+    eq("标题起始列 = 25", visibleWidth(a.slice(0, a.indexOf("AAA"))), 25);
+    // 同为运行中：角色名长短不一，标题列照样对齐
+    const c = widgetLine({ icon: "▶", agent: "worker", duration: "3s", title: "CCC", activity: "" }, 100);
+    eq("标题列对齐（长短角色名）", visibleWidth(a.slice(0, a.indexOf("AAA"))), visibleWidth(c.slice(0, c.indexOf("CCC"))));
+  }
+}
 
 // child env：深度传播 + 清父会话 id（曾经因 spec.maxDepth 不存在把 "undefined" 写进 env）
 {

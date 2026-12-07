@@ -2,13 +2,15 @@
  * fleet.ts — "舰队"视图：运行中任务的实时状态 + /acp-fleet 列表
  *
  * 两个用途：
- *   1. widget：pi 编辑器下方常驻一小块，列出正在跑的子代理（角色 / 耗时 / 最近一次工具调用），
- *      让用户不用翻日志就知道后台在干什么。
+ *   1. widget：pi 编辑器下方（状态栏上方）常驻一小块，一行一个正在跑的子代理——
+ *      角色 / 工作时长 / 任务标题 / 最近一次工具调用，让用户不用翻日志就知道后台在干什么。
  *   2. /acp-fleet：本会话所有 run 的列表（运行中在前、已结束按时间倒序），选中可看活动日志尾部。
  *      TUI 下是带边框的 overlay；非 TUI（rpc/print）退化为纯文本。
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
+
+import { stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { DelegateRun, Runner } from "./runner.ts";
 import type { Usage } from "./events.ts";
@@ -66,19 +68,158 @@ export function orderRuns(runs: DelegateRun[]): DelegateRun[] {
   return [...live, ...done];
 }
 
-/** widget 行。没有运行中任务时返回空数组（调用方据此清掉 widget）。 */
-export function widgetLines(runner: Runner, now = Date.now()): string[] {
+/** widget 最多列几个 run。pi 对 widget 有 10 行硬上限（超出只显示"truncated"），这里留出余量给表头与折叠行。 */
+export const WIDGET_MAX_ROWS = 6;
+/** 图标列：▶(1列)/⏳(2列) + 至少 1 个视觉空格，定宽 3 保证两种状态混排时后面的列对齐。 */
+const ICON_COL = 3;
+const AGENT_COL = 11;
+const DURATION_COL = 8;
+
+/** 任务标题压成单行：换行/制表符变空格，连续空白合并。 */
+export function oneLine(s: string): string {
+  return s.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+}
+
+export interface WidgetRow {
+  icon: string;
+  agent: string;
+  /** 工作时长；排队中的 run 为 undefined（渲染成"排队"）。 */
+  duration?: string;
+  title: string;
+  /** 最近一次工具调用摘要，可能为空。 */
+  activity: string;
+}
+
+/** 把一个 run 整理成 widget 行的纯数据，渲染与自检都读它。 */
+export function widgetRow(r: DelegateRun, now = Date.now()): WidgetRow {
+  const running = r.status === "running" && r.startedAt > 0;
+  return {
+    icon: statusIcon(r),
+    agent: r.agent,
+    duration: running ? fmtDuration(now - r.startedAt) : undefined,
+    title: oneLine(r.title) || "(无标题)",
+    activity: oneLine(r.state.lastActivity ?? ""),
+  };
+}
+
+/** 按可见宽度截断（中文/emoji 占多列），到上限就换成省略号。宽度 ≤0 返回空串。 */
+export function clip(s: string, width: number): string {
+  return width <= 0 ? "" : truncateToWidth(s, width, "…");
+}
+
+/**
+ * 去掉终端转义序列。clip() 截断时会在省略号前插一个裸 reset（\x1b[0m）：终端里无害，
+ * 但 TUI 行内无颜色时它多余，RPC 客户端更不该收到。各渲染路径出列前都过一遍。
+ */
+export function plain(s: string): string {
+  return stripTerminalSequences(s);
+}
+
+/** 按可见宽度右补空格。String.prototype.padEnd 按码元数算，中文会多占一倍——这里不能用。 */
+export function padEndW(s: string, width: number): string {
+  const pad = width - visibleWidth(s);
+  return pad > 0 ? s + " ".repeat(pad) : clip(s, width);
+}
+
+/** 按可见宽度左补空格（时长列右对齐用）。 */
+export function padStartW(s: string, width: number): string {
+  const pad = width - visibleWidth(s);
+  return pad > 0 ? " ".repeat(pad) + s : clip(s, width);
+}
+
+/** 一行 widget 的分段：纯文本，调用方按语义着色后再拼。 */
+export interface WidgetSegments {
+  icon: string;
+  /** 已 padEnd 到角色列宽。 */
+  agent: string;
+  /** 已 padStart 到时长列宽。 */
+  duration: string;
+  /** 已按剩余宽度截断。 */
+  title: string;
+  /** 已截断；空串表示本行不放活动。 */
+  activity: string;
+}
+
+/** 分段拼回一行（icon 已含对齐空格，直接接角色列）。 */
+export function joinSegments(s: WidgetSegments): string {
+  return `${s.icon}${s.agent} ${s.duration}  ${s.title}${s.activity ? ` · ${s.activity}` : ""}`;
+}
+
+/**
+ * 单行布局：`图标 角色  时长  标题 · 活动`。
+ *
+ * 角色与时长是定宽列（角色左对齐、时长右对齐），这样多个 run 叠在一起时标题起始列对齐，扫一眼就能找到任务；
+ * 标题拿剩余宽度的约 55%，其余留给活动。窄终端下先舍活动再舍标题，保证标题始终看得见一半以上。
+ * 全部是纯文本：着色后的串不好再做宽度计算，着色交给调用方。
+ *
+ * 极窄终端（< 固定列宽度）的角色/时长列会按比例让位，至少保 4 列给角色、4 列给时长（"12m3s" 放不下就截，"排队"放得下）。
+ */
+export function widgetSegments(row: WidgetRow, width: number): WidgetSegments {
+  const SEP = 1 + 2; // 角色后 1 空格、时长后 2 空格
+  // 图标列定宽 3：▶ 补 2 空格、⏳ 补 1 空格——运行中/排队的行混排时后面的列才对齐
+  const iconW = ICON_COL;
+  // 期望的固定列宽，窄屏时按剩余空间等比压缩
+  let agentCol = AGENT_COL;
+  let durCol = DURATION_COL;
+  const avail = width - iconW - SEP; // 图标 + 分隔符之后能给两列的空间
+  if (avail < agentCol + durCol) {
+    const shrink = Math.max(0, avail);
+    agentCol = Math.max(4, Math.min(agentCol, Math.ceil((shrink * AGENT_COL) / (AGENT_COL + DURATION_COL))));
+    durCol = Math.max(4, Math.min(durCol, Math.max(0, shrink - agentCol)));
+    // 两列都顶到最小值还放不下：时长列让出全部剩余
+    if (agentCol + durCol > shrink) agentCol = Math.max(0, shrink - durCol);
+  }
+  const fixed = iconW + SEP + agentCol + durCol;
+  const rest = Math.max(0, width - fixed);
+  let titleW = Math.min(visibleWidth(row.title), Math.floor((rest * 55) / 100));
+  // 活动留 45%，但要减去它前面的 " · " 分隔符
+  let actW = Math.min(visibleWidth(row.activity), Math.floor((rest * 45) / 100) - 3);
+  // 活动连分隔符都放不下就整段不要，标题拿剩余宽度
+  if (actW < 4) {
+    titleW = Math.min(visibleWidth(row.title), rest);
+    actW = 0;
+  }
+  return {
+    icon: padEndW(row.icon, iconW),
+    agent: padEndW(row.agent, agentCol),
+    duration: padStartW(row.duration ?? "排队", durCol),
+    title: clip(row.title, titleW),
+    activity: actW > 0 ? clip(row.activity, actW) : "",
+  };
+}
+
+export function widgetLine(row: WidgetRow, width: number): string {
+  return joinSegments(widgetSegments(row, width));
+}
+
+export interface WidgetModel {
+  head: string;
+  rows: WidgetRow[];
+  /** 超出 WIDGET_MAX_ROWS 被折叠的个数。 */
+  more: number;
+}
+
+/** 从 runner 取当前要在 widget 上显示的内容；没有运行中任务时 rows 为空、more 为 0。 */
+export function widgetModel(runner: Runner, now = Date.now()): WidgetModel {
   const live = orderRuns([...runner.runs.values()]).filter((r) => r.status === "running" || r.status === "queued");
-  if (live.length === 0) return [];
-  const head = `acp-delegate · ${live.length} 运行中${runner.queuedCount ? ` · ${runner.queuedCount} 排队` : ""}`;
-  const rows = live.slice(0, 6).map((r) => {
-    const dur = r.status === "running" && r.startedAt ? fmtDuration(now - r.startedAt) : "排队";
-    // 工具标签可能很长（带参数），截到 48 字，别把 widget 撑折
-    const act = r.state.lastActivity ? ` ${r.state.lastActivity.length > 48 ? r.state.lastActivity.slice(0, 47) + "…" : r.state.lastActivity}` : "";
-    return ` ${statusIcon(r)} ${r.agent} ${dur}${act}`;
-  });
-  const more = live.length > 6 ? [` … 还有 ${live.length - 6} 个，/acp-fleet 查看`] : [];
-  return [head, ...rows, ...more];
+  if (live.length === 0) return { head: "", rows: [], more: 0 };
+  return {
+    head: `acp-delegate · ${live.length} 运行中${runner.queuedCount ? ` · ${runner.queuedCount} 排队` : ""}`,
+    rows: live.slice(0, WIDGET_MAX_ROWS).map((r) => widgetRow(r, now)),
+    more: Math.max(0, live.length - WIDGET_MAX_ROWS),
+  };
+}
+
+/** widget 的纯文本行（RPC 走 extension_ui_request 只认字符串数组；也是自检的断言对象）。 */
+export function widgetLines(runner: Runner, now = Date.now(), width = 100): string[] {
+  return widgetTextLines(widgetModel(runner, now), width);
+}
+
+export function widgetTextLines(m: WidgetModel, width: number): string[] {
+  if (m.rows.length === 0) return [];
+  const lines = [m.head, ...m.rows.map((r) => plain(widgetLine(r, Math.max(0, width - 2))))];
+  if (m.more > 0) lines.push(`… 还有 ${m.more} 个，/acp-fleet 查看`);
+  return lines;
 }
 
 /** 文件尾部若干字节（按行对齐）。读不到返回空串。 */

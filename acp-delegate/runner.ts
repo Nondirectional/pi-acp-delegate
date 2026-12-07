@@ -251,6 +251,8 @@ export class Gate {
 export interface RunCallbacks {
   onStart?: (run: DelegateRun) => void;
   onDone?: (run: DelegateRun) => void;
+  /** 子代理每有新活动（工具调用开始/结束、文本块结束）时触发，widget 据此即时刷新。 */
+  onActivity?: (run: DelegateRun) => void;
 }
 
 export class Runner {
@@ -418,7 +420,14 @@ export class Runner {
       if (buf.length > 1024 * 1024) buf = buf.slice(-1024 * 1024);
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
-      for (const l of lines) applyEventLine(l, run.state, sink);
+      const before = run.state.lastActivity;
+      let acted = false;
+      for (const l of lines) {
+        applyEventLine(l, run.state, sink);
+        // 只在活动真的变了时通知：流式 delta 一秒能来几十行，逐行回调会让 widget 重建到卡顿
+        if (run.state.lastActivity !== before) acted = true;
+      }
+      if (acted) this.cb.onActivity?.(run);
     });
     child.stderr?.on("data", (d: Buffer) => {
       stderr += d.toString("utf-8");

@@ -3,7 +3,7 @@
  *
  * 背景：主会话是"指挥官"，调研/实现/评审这类边界清晰的工作应该交给干净上下文的子代理并行做，
  * 主会话只看结论。这样主会话上下文不被几万行代码阅读污染，也天然并行。
- * 本扩展替代 billion-context 自带的 acp_delegate（那套把子代理和上下文压缩绑在一起，用户只想要前者），
+ * 本扩展是 acp_delegate 的独立实现，替代前身方案（那套把子代理和上下文压缩绑在一起，用户只想要前者），
  * 三个工具名、参数 schema、运行语义与之保持一致，既有用法无需改动。
  *
  * 三个工具：
@@ -17,11 +17,11 @@
  */
 
 import { existsSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
 
 import { Type } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 import { discoverAgents, findAgent, formatAgentList, installBuiltinAgents, type AgentConfig } from "./agents.ts";
 import {
@@ -35,20 +35,19 @@ import {
 } from "./config.ts";
 import { DELEGATE_SYSTEM_NOTE, Notifier, alreadyDelivered, formatWaitBody } from "./notify.ts";
 import { Runner, type DelegateRun } from "./runner.ts";
-import { fleetSnapshot, widgetLines } from "./fleet.ts";
+import { fleetSnapshot, plain, widgetLines, widgetModel, widgetSegments } from "./fleet.ts";
 
-// pi-tui 由 pi 宿主提供。用 createRequire 懒加载并容错：拿不到就退化为纯文本渲染，
-// 不能因为一个 UI 包让整个扩展加载失败。
-const require = createRequire(import.meta.url);
-let tui: { Text?: new (text: string, padX?: number, padY?: number) => unknown; truncateToWidth?: (s: string, w: number, ellipsis?: string) => string; matchesKey?: (data: string, key: string) => boolean } | null = null;
-function piTui() {
-  if (tui === null) {
-    try {
-      tui = require("@earendil-works/pi-tui");
-    } catch {
-      tui = {};
-    }
-  }
+// pi-tui 由 pi 宿主以 ESM 别名提供（jiti 模块映射），createRequire 走的是 CJS 解析，看不到它——
+// 曾经因此一直 require 失败、/acp-fleet overlay 从没真正显示过。改用动态 import()，结果缓存在模块级；
+// 同步回调（消息渲染器）只读已到的缓存，没到就降级，不能因为一个 UI 包让整个扩展加载失败。
+type PiTui = typeof import("@earendil-works/pi-tui");
+let tui: PiTui | null = null;
+const tuiReady: Promise<PiTui | null> = import("@earendil-works/pi-tui").then(
+  (m) => (tui = m),
+  () => null,
+);
+/** 同步读缓存；没加载完或拿不到返回 null。 */
+function piTui(): PiTui | null {
   return tui;
 }
 
@@ -111,26 +110,59 @@ export default function (pi: ExtensionAPI) {
       updateWidget();
       notifier?.enqueue(run);
     },
+    // 子代理每次工具调用开始/结束都即时刷新 widget 的"正在干什么"列
+    onActivity: () => requestWidgetRender(),
   });
   notifier = new Notifier(pi, runner, policy);
 
-  // ── widget ─────────────────────────────────────────────────────────────
+  // ── widget：编辑器下方（状态栏上方）常驻，一行一个正在跑的子代理 ─────────────
+  //   角色 · 工作时长 · 任务标题 · 最近活动
+  //
+  // 两种宿主两种做法：
+  //   TUI  用组件工厂（setWidget 的第二个重载）：render(width) 直接拿到可用宽度，不用猜终端列宽；
+  //        组件只建一次，每秒/每次活动只 invalidate + requestRender，不重建组件树。
+  //   RPC  setWidget 只认字符串数组（走 extension_ui_request，客户端自己渲染），按需推。
+  //   print/json（hasUI=false）没有 UI，完全不碰。
+  //
+  // TUI 组件不在运行数归零时销毁：setWidget(undefined) 会让 pi 丢掉组件，下次派发得重建；
+  // 而"没有任务"时 render() 返回空行就够了，不占高度。
   let widgetTimer: ReturnType<typeof setInterval> | null = null;
+  let widgetDirty = true; // 组件 render 缓存失效标记
+  /** 当前会话的 ExtensionUIContext（session_start 时存下）。setWidget/setStatus 只在 ctx.ui 上，不在 pi 上。 */
+  let widgetUi: Pick<ExtensionUIContext, "setWidget"> | null = null;
+  /** TUI 组件的宿主句柄：有它就走 invalidate + requestRender，没有就走字符串数组。 */
+  let widgetTui: { requestRender(): void } | null = null;
+
+  /** 请求重绘：TUI 下让组件缓存失效并请求渲染；其它宿主改推字符串数组。 */
+  function requestWidgetRender() {
+    widgetDirty = true;
+    if (widgetTui) {
+      widgetTui.requestRender();
+      return;
+    }
+    pushWidgetLines();
+  }
+
+  /** 没有 TUI 组件时的降级路径（RPC）：按当前状态推/清字符串数组 widget。 */
+  function pushWidgetLines() {
+    if (!widgetUi) return;
+    const lines = widgetLines(runner, Date.now());
+    widgetUi.setWidget("acp-delegate", lines.length === 0 ? undefined : lines, { placement: "belowEditor" });
+  }
+
+  /** 运行数变化（起跑/结束）时调：按需起停走秒定时器，并重绘。 */
   function updateWidget() {
     if (runner.activeCount === 0 && runner.queuedCount === 0) {
       if (widgetTimer) {
         clearInterval(widgetTimer);
         widgetTimer = null;
       }
-      pi.setWidget?.("acp-delegate", undefined);
-      return;
+    } else if (!widgetTimer) {
+      // 只负责走秒（活动变化另有 onActivity 即时刷新）。unref：不让定时器拖住进程退出。
+      widgetTimer = setInterval(() => requestWidgetRender(), 1000);
+      widgetTimer.unref?.();
     }
-    pi.setWidget?.("acp-delegate", widgetLines(runner));
-  }
-  function ensureWidgetTimer() {
-    if (widgetTimer) return;
-    widgetTimer = setInterval(() => updateWidget(), 1000);
-    widgetTimer.unref?.();
+    requestWidgetRender();
   }
 
   // ── 角色缓存（2 秒内同 cwd 不重复扫目录） ─────────────────────────────
@@ -201,7 +233,7 @@ export default function (pi: ExtensionAPI) {
       },
       { task, resumedFrom: resumeRun?.runId, timeoutMs, parentSignal: signal },
     );
-    ensureWidgetTimer();
+    updateWidget(); // 起跑/排队：开始走秒并重绘
 
     if (wantAsync) {
       return text(
@@ -328,12 +360,13 @@ export default function (pi: ExtensionAPI) {
 
   // ── 通知在 TUI 里的渲染：去掉外层标签，状态行上色 ─────────────────────
   pi.registerMessageRenderer("acp-delegate-notify", (message, _opts, theme) => {
-    const T = piTui().Text as new (t: string, x: number, y: number) => { render(w: number): unknown[] } | undefined;
+    const T = piTui()?.Text;
     const body = String(message.content)
       .replace(/<\/?acp_delegate_notifications>/g, "")
       .trim();
+    // 同步回调：只读已到的缓存。扩展加载时已发起 import()，到第一条通知时基本都已就绪
     if (!T) {
-      return { render: () => body.split("\n") } as never;
+      return { render: () => body.split("\n"), invalidate() {} };
     }
     const colored = body
       .split("\n")
@@ -343,7 +376,7 @@ export default function (pi: ExtensionAPI) {
         : l,
       )
       .join("\n");
-    return new T(colored, 1, 0) as never;
+    return new T(colored, 1, 0);
   });
 
   // ── /acp-fleet 与快捷键 ───────────────────────────────────────────────
@@ -354,21 +387,20 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify?.(snap(0));
       return;
     }
+    // 命令处理器是 async：这里可以等模块到位
+    const tuiMod = (await tuiReady) ?? piTui();
+    if (!tuiMod) {
+      // pi-tui 拿不到（极端情况）：退化为纯文本，不能让 /acp-fleet 把宿主搞崩
+      ctx.ui.notify?.(snap(0));
+      return;
+    }
+    const { truncateToWidth: tw, matchesKey } = tuiMod;
     await ctx.ui.custom(
       async (t, theme, _kb, done) => {
-        const { matchesKey } = piTui() as { matchesKey?: (d: string, k: string) => boolean };
-        const T = piTui().Text as (new (s: string, x: number, y: number) => { render(w: number): unknown[] }) | undefined;
-        const tw = piTui().truncateToWidth ?? ((s: string, w: number) => (s.length > w ? s.slice(0, w - 1) + "…" : s));
-        if (!T) {
-          // pi-tui 拿不到（极端情况）：退化为纯文本，不能让 /acp-fleet 把宿主搞崩
-          ctx.ui.notify?.(snap(0));
-          done(undefined);
-          return { render: () => [] as unknown[], invalidate() {}, handleInput() {} };
-        }
         let sel = 0;
         let offset = 0;
-        const comp = {
-          render(w: number): unknown[] {
+        const comp: Component = {
+          render(w: number): string[] {
             const n = Math.max(1, runner.runs.size);
             sel = ((sel % n) + n) % n;
             const lines = snap(sel).split("\n");
@@ -386,12 +418,11 @@ export default function (pi: ExtensionAPI) {
           },
           invalidate() {},
           handleInput(data: string) {
-            const mk = matchesKey ?? (() => false);
-            if (mk(data, "escape") || mk(data, "ctrl+c") || data === "q") done(undefined);
-            else if (mk(data, "up") || data === "k") { sel -= 1; this.invalidate(); }
-            else if (mk(data, "down") || data === "j") { sel += 1; this.invalidate(); }
-            else if (mk(data, "pagedown")) offset += 10;
-            else if (mk(data, "pageup")) offset = Math.max(0, offset - 10);
+            if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") done(undefined);
+            else if (matchesKey(data, "up") || data === "k") { sel -= 1; this.invalidate(); }
+            else if (matchesKey(data, "down") || data === "j") { sel += 1; this.invalidate(); }
+            else if (matchesKey(data, "pageDown")) offset += 10;
+            else if (matchesKey(data, "pageUp")) offset = Math.max(0, offset - 10);
             t.requestRender();
           },
         };
@@ -404,9 +435,68 @@ export default function (pi: ExtensionAPI) {
   if (policy.fleetShortcut) pi.registerShortcut(policy.fleetShortcut as never, { description: "打开 acp-fleet", handler: openFleet });
 
   // ── 事件钩子 ───────────────────────────────────────────────────────────
+  // widget 是会话级 UI：session_start 时装配，session_shutdown 时拆掉。
+  // /new、/resume、/reload 都会走这对钩子（旧实例 shutdown → 新实例 start），不会留孤儿组件。
+  pi.on("session_start", async (_event, ctx) => {
+    if (!ctx.hasUI) return; // print/json 没有 UI，什么都不做
+    widgetUi = ctx.ui;
+    if (ctx.mode !== "tui") return; // RPC：只走 pushWidgetLines 的字符串数组
+    // 等 pi-tui 到位再装配组件；拿不到就退回字符串数组，不让 widget 拖垮扩展
+    if (!(await tuiReady)) return;
+    ctx.ui.setWidget(
+      "acp-delegate",
+      (t, theme) => {
+        widgetTui = t;
+        let cachedWidth = -1;
+        let cachedLines: string[] = [];
+        return {
+          render(width: number): string[] {
+            if (!widgetDirty && cachedWidth === width) return cachedLines;
+            widgetDirty = false;
+            cachedWidth = width;
+            const m = widgetModel(runner, Date.now());
+            if (m.rows.length === 0) return (cachedLines = []);
+            const inner = Math.max(0, width - 2); // 留出左右各 1 列边距
+            const lines = [theme.fg("dim", m.head)];
+            for (const row of m.rows) {
+              const s = widgetSegments(row, inner);
+              // icon 段已含对齐空格（▶/⏳ 都是 3 列），直接接角色列。title/activity 先 strip：
+              // truncateToWidth 截断时会在省略号前插一个裸 reset，行内无颜色时它多余，行尾时则被下一行的 fg 盖掉
+              lines.push(
+                theme.fg("accent", s.icon) +
+                  theme.fg("accent", s.agent) +
+                  " " +
+                  theme.fg("muted", s.duration) +
+                  "  " +
+                  plain(s.title) +
+                  (s.activity ? theme.fg("dim", ` · ${plain(s.activity)}`) : ""),
+              );
+            }
+            if (m.more > 0) lines.push(theme.fg("dim", `… 还有 ${m.more} 个，/acp-fleet 查看`));
+            return (cachedLines = lines);
+          },
+          invalidate() {
+            widgetDirty = true;
+          },
+          dispose() {
+            if (widgetTui === t) widgetTui = null;
+          },
+        };
+      },
+      { placement: "belowEditor" },
+    );
+    // 装配完立刻按当前状态刷一次
+    requestWidgetRender();
+  });
   pi.on("session_shutdown", () => {
     notifier?.shutdown();
     runner.shutdownAll();
+    if (widgetTimer) {
+      clearInterval(widgetTimer);
+      widgetTimer = null;
+    }
+    widgetTui = null;
+    widgetUi = null;
   });
   // 模型 read/cat 结果文件 → 标记已读（notifyIfRead）
   pi.on("tool_call", (event) => {

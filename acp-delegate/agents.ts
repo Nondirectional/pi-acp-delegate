@@ -103,6 +103,14 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
   return out;
 }
 
+/**
+ * 只读扩展自带的内置角色模板（不掺用户/项目级覆盖）。自检用它断言"随包发布的默认值"，
+ * 与用户机器上已被定制过的 ~/.pi/agent/agents/ 解耦。
+ */
+export function builtinAgentTemplates(): AgentConfig[] {
+  return loadAgentsFromDir(join(extensionDir(), "agents"), "user");
+}
+
 function isDir(p: string): boolean {
   try {
     return statSync(p).isDirectory();
