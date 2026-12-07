@@ -46,6 +46,7 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 
 - 默认异步：派发后立刻返回 runId；子代理结束时自动注入一条**完成通知**（只带结果文件路径，不带正文），模型需要细节就 `read` 那个路径。失败的通知带 `FAILED ⚠️` 头和错误摘录，不会静默。
 - `pi -p` / JSON / SDK 等一次性宿主下自动降级为同步，结果直接作为工具结果返回。
+- TUI 与 RPC（`pi --mode rpc`）下保持异步。主模型派发后**不必**立刻 `wait`：有未投递的后台 run 时 pi 不会进入 `agent_settled`，等全部终态后以完成通知作为新一轮的起点（见下文"RPC 宿主下的异步派发"）。
 - 结果三件套在 `$TMPDIR/acp-delegate/<runId>.{out,activity,session.jsonl}`：`.out` 是最终回复，`.activity` 是工具调用流水，`.session.jsonl` 供 `resumeFrom` 续跑。
 - `/acp-fleet`（或 `ctrl+alt+d`）看本会话所有 run。运行中任务在**编辑器下方、状态栏上方**有一块 widget，一行一个：`角色 · 工作时长 · 任务标题 · 最近活动`，时长每秒走，活动随子代理的工具调用即时变；超过 6 个折叠成一行提示。
 
@@ -91,6 +92,19 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 | `PI_ACP_DELEGATE_NOTIFY_COALESCE_MS` | 300 | 多个 run 在窗口内完成 → 合并成一条通知 |
 
 时限类设 `0` = 关闭。非法值只告警并回退默认，不会让会话起不来。
+
+### RPC 宿主下的异步派发
+
+RPC 宿主（IDE、daemon、自己的客户端）通常是"一个任务拉一个 `pi --mode rpc` 子进程、跑完就关"的模式。扩展在这里做了两件事，宿主侧要知道：
+
+**1. `agent_settled` 之前不会 settle。** 主模型调用 `acp_delegate` 拿到 runId 就结束本轮时，steer 队列是空的，pi 本来会立刻发 `agent_settled`——宿主一收到就关 stdin，pi 关停，还在跑的子代理被连带杀掉，通知永远送不到。现在扩展注册了 `agent_before_settle`：有未投递的后台 run 就阻塞到它们全部终态，再把完成通知以 `custom_message` entry 注入并 `continue`，pi 回到 `agent_start` 开新一轮，模型在新一轮里读到结果。`agent_settled` 只会在通知投递完、新轮也结束后才发出。
+   - 通知在 RPC 事件流里表现为 `entry_appended`（`entry.type === "custom_message"`，`customType === "acp-delegate-notify"`），**不是** `message_end role=custom`；后者只在主模型还在忙（流式/工具执行中）时才会出现。
+   - 宿主**以 `agent_settled` 作为关停边界是兼容的**；像 nontica daemon 那样在 `agent_settled` 后关 stdin 没问题。不要用 `agent_end` 当边界——重试、压缩、通知续跑都会让 `agent_end` 之后还有新一轮。
+   - TUI 下这条路径同样生效：它消除了原来 `sendMessage(steer)` 与 settle 的竞态。等待期间按 Esc 只停止等待、**不杀子代理**（与 `acp_delegate_wait` 对中止的语义一致），run 结束后仍会收到通知。
+
+**2. 心跳。** 只要有 running/queued 的 run，扩展每 60s 调一次 `ctx.ui.setStatus("acp-delegate", …)`。RPC 下每次调用都写一条 `extension_ui_request`（`method: "setStatus"`）协议记录，不进会话文件、不进 LLM 上下文；TUI 下是 footer 状态栏的一行"等待 N 个子代理 · 已等 Xm"。宿主的 idle watchdog **必须把任何可解析的协议记录算作活动**，不能只看 `agent_*` / `message_*` 事件——否则 `acp_delegate_wait` 长等待期间（主会话 stdout 完全静默、子代理在后台跑）会被误判卡死，wait 被打断，子代理以 `parent aborted` 收场。
+
+一个没能覆盖的场景：宿主在 run 期间被取消/超时（任务级 deadline、用户取消、daemon 重连）仍会 SIGTERM pi，进而杀掉子代理——这超出扩展的控制范围，只能靠 `resumeFrom` 续跑。
 
 ### 派发纪律（建议写进 AGENTS.md）
 
@@ -141,6 +155,7 @@ subagent-models/index.ts   /submodel
 ```
 
 `scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume / widget 内容），需要能连到模型。
+`scripts/rpc-settle-test.mjs` 专门验证 RPC 宿主兼容性：客户端一收到 `agent_settled` 就关 stdin（模拟 nontica daemon），断言通知先于 settle 到达、新轮读到子代理结果、等待期间有 setStatus 心跳。
 `scripts/tui-widget-smoke.sh` 用 `script(1)` 起真正的 TUI 并抓 `PI_TUI_WRITE_LOG`，验 RPC 验不到的组件路径：位置、三种主题色、`/acp-fleet` overlay 能打开。
 
 ## License

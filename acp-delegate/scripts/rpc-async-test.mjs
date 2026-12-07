@@ -8,6 +8,11 @@
  *   ④ 看到由通知触发的第二轮 assistant 回复（triggerTurn 生效）
  * 任何一步超时都算失败并打印已收到的事件。
  *
+ * 通知的观察点有两个（命中任一即可）：
+ *   - entry_appended 的 custom_message：主模型空闲时走 agent_before_settle 的 entries 注入（RPC 宿主下的主路径；
+ *     pi 1.8 对 boundary 注入的消息只发 entry_appended，不发 message_start/end）；
+ *   - message_end role=custom：主模型还在忙时走 Notifier.flush() 的 sendMessage(steer)。
+ *
  * 用法：node scripts/rpc-async-test.mjs [role] [task]
  */
 import { spawn } from "node:child_process";
@@ -42,7 +47,11 @@ child.stdout.on("data", (d) => {
     if (!line) continue;
     let e;
     try { e = JSON.parse(line); } catch { continue; }
-    if (e.type === "message_end") {
+    if (e.type === "entry_appended" && e.entry?.type === "custom_message" && e.entry?.customType === "acp-delegate-notify") {
+      // before_settle 路径：通知作为 boundary entry 持久化，只发 entry_appended
+      console.log(`[${Date.now() - t0}ms] NOTIFY entry_appended: ${JSON.stringify(String(e.entry.content).slice(0, 220))}`);
+      seen.notify = e.entry;
+    } else if (e.type === "message_end") {
       const m = e.message;
       if (m.role === "assistant") {
         seen.turns += 1;

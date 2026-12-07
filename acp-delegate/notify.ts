@@ -101,6 +101,14 @@ export function tailOf(text: string, max: number): string {
 export class Notifier {
   private timer: ReturnType<typeof setTimeout> | null = null;
 
+  /**
+   * true = 主会话正卡在 agent_before_settle 等子代理终态（见 index.ts）。
+   * 此时 enqueue() 只标记 notifyQueued、不启动 flush 定时器——定时器若在 settle 前后抢跑，
+   * 会和 handler 用 entries 的那次投递撞车（同一 run 注入两遍）。settle 路径结束后由
+   * endSettleWait() 复位；session_shutdown 的 shutdown() 也复位。
+   */
+  settleWaiting = false;
+
   private pi: ExtensionAPI;
   private runner: Runner;
   private policy: Policy;
@@ -115,33 +123,53 @@ export class Notifier {
     if (run.status === "cancelled" && run.parentSignal?.aborted) return; // 父会话自己中止的不必再通知
     if (run.injected || run.consumed || run.readSuppressed) return;
     run.notifyQueued = true;
+    // settle 等待中由 before_settle handler 统一投递（模型此刻空闲，steer 队列没人消费）
+    if (this.settleWaiting) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => this.flush(), this.policy.notifyCoalesceMs);
     this.timer.unref?.();
   }
 
-  /** 把队列里所有待通知的 run 合成一条消息注入。投递成功才标记 injected。 */
-  flush(): void {
+  /**
+   * agent_before_settle 开始等待时调：接管投递，并撤掉可能在等待前刚挂上的 flush 定时器。
+   * 不撤的话，几百毫秒后 timer 抢跑会和 handler 的 entries 投递重复（同一条通知发两遍）。
+   */
+  beginSettleWait(): void {
+    this.settleWaiting = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+  }
+
+  /** settle 等待结束（无论投递与否）都要复位，让 enqueue 恢复常规定时器路径。 */
+  endSettleWait(): void {
+    this.settleWaiting = false;
+  }
+
+  /**
+   * settle 等待结束后的投递批量：待通知的 run + 等待期间新终态的 run。
+   * 返回空数组 = 没有要投递的（全被 wait/read 抢走），调用方直接返回 undefined 让 pi settle，避免空转一轮。
+   * 摘标记的时机与 flush 相同：进批即清 notifyQueued，投递成功才标 injected。
+   */
+  settleBatch(): DelegateRun[] {
     const batch = [...this.runner.runs.values()].filter(
       (r) =>
-        // 二次过薄：入队后 run 可能已被 wait 取走（consumed）或被 read 抑制，flush 时再查一遍。
-        // 典型竞态：run 在 7.2s 结束触发 onDone 入队，同一 tick 里 wait 返回并标记 consumed。
         r.notifyQueued &&
         !r.consumed &&
         !r.injected &&
         !r.readSuppressed &&
         (r.status === "completed" || r.status === "failed" || r.status === "cancelled"),
     );
-    if (batch.length === 0) {
-      for (const r of this.runner.runs.values()) r.notifyQueued = false;
-      return;
-    }
     for (const r of batch) r.notifyQueued = false;
+    return batch;
+  }
 
+  /**
+   * 拼装一条通知的正文（flush 与 settle 两条投递路径共用，措辞完全一致）：
+   * batch 各段 + 更早"丢了通知"的旧 run（Recovery notice）。runs 是这次投递会覆盖的全部 run。
+   */
+  compose(batch: DelegateRun[]): { content: string; runs: DelegateRun[] } {
     const sections = batch.map((r) => formatRunSection(r));
     // 顺带把更早"丢了通知"的 run 一起带上
     const lost = this.runner.undelivered().filter((r) => !batch.includes(r));
@@ -153,17 +181,44 @@ export class Notifier {
     }
     const text = sections.join("\n\n---\n\n");
     const content = `<acp_delegate_notifications>\n${text}\n</acp_delegate_notifications>`;
+    return { content, runs: [...batch, ...lost] };
+  }
+
+  /** 投递成功后统一标 injected（发送/entries 已成定局才调）。 */
+  markInjected(runs: DelegateRun[]): void {
+    for (const r of runs) r.injected = true;
+  }
+
+  /** 投递失败放回队列：下次 flush 的 Recovery 还能带上它们。 */
+  requeue(runs: DelegateRun[]): void {
+    for (const r of runs) r.notifyQueued = true;
+  }
+
+  /** 把队列里所有待通知的 run 合成一条消息注入（steer）。投递成功才标记 injected。 */
+  flush(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    // 二次过薄：入队后 run 可能已被 wait 取走（consumed）或被 read 抑制，flush 时再查一遍。
+    // 典型竞态：run 在 7.2s 结束触发 onDone 入队，同一 tick 里 wait 返回并标记 consumed。
+    const batch = this.settleBatch();
+    if (batch.length === 0) {
+      for (const r of this.runner.runs.values()) r.notifyQueued = false;
+      return;
+    }
+    const { content, runs } = this.compose(batch);
 
     try {
       this.pi.sendMessage(
-        { customType: NOTIFY_CUSTOM_TYPE, content, display: true, details: { runs: [...batch, ...lost].map((r) => r.runId) } },
+        { customType: NOTIFY_CUSTOM_TYPE, content, display: true, details: { runs: runs.map((r) => r.runId) } },
         { triggerTurn: true, deliverAs: "steer" },
       );
       // 发送成功后才标记：发送抛错时 run 保持未投递，下次 flush 的 Recovery 还能带上它。
-      for (const r of [...batch, ...lost]) r.injected = true;
+      this.markInjected(runs);
     } catch (e) {
       // 两类都要放回：batch 重新入队，lost 恢复 notifyQueued 让下次 flush 再带上
-      for (const r of [...batch, ...lost]) r.notifyQueued = true;
+      this.requeue(runs);
       console.error(`[acp-delegate] 通知注入失败：${e instanceof Error ? e.message : String(e)}`);
     }
   }
@@ -212,5 +267,6 @@ export class Notifier {
   shutdown(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.settleWaiting = false;
   }
 }

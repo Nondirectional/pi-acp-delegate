@@ -51,7 +51,9 @@ const checks = [
   ["widget 行含角色 + 时长 + 任务标题", hasText(/oracle\s+\d+s\s+Run bash: sleep 25/)],
   ["时长走过 ≥5s（定时器在走秒）", hasText(/oracle\s+[5-9]s\s+Run bash/)],
   ["活动列随工具调用变化（onActivity 即时刷新）", hasText(/oracle\s+\d+s\s+Run bash[^\n]*· bash\(command=/)],
-  ["标题超宽时省略号截断", hasText(/TUI_OK; th…/) || hasText(/Run bash: sleep 25 && echo TUI_OK; then reply exactly: DONE\s{2,}/)],
+  // 标题 59 列：活动列出现前拿满剩余宽度（不截）；活动列出现后被压到 40 列（截成 TUI_OK; th…）。
+  // 两种帧都合法，断言不能依赖差分渲染恰好发出带尾随空格的那一帧（曾经因此偶发失败）。
+  ["标题在活动列出现后按宽度截断", hasText(/TUI_OK; th…/) || (hasText(/echo TUI_OK; then reply exactly: DONE/) && !hasText(/DONE · /))],
   ["图标/角色带 accent 色", has(/\x1b\[[0-9;]*m▶/)],
   ["时长带 muted 色（右对齐）", has(/\x1b\[[0-9;]*m\s+\d+s\x1b\[[0-9;]*m  /)],
   ["表头带 dim 色", has(/\x1b\[[0-9;]*macp-delegate · 1 运行中/)],

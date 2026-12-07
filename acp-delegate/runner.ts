@@ -450,6 +450,9 @@ export class Runner {
         return;
       }
       if (run.timedOut) {
+        // 被看门狗杀：pi 收到 SIGTERM 直接退出，stderr 往往是空的——不补这一句，通知里就只有一个
+        // 光秃秃的 FAILED 头，错误摘录为空，主会话看不出是"超时"还是"崩了"。
+        run.state.errors.push(`看门狗终止（${run.timedOut}）：子代理在时限内没有完成`);
         finish("failed", code, signal);
         return;
       }

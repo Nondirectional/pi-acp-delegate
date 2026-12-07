@@ -33,9 +33,9 @@ import {
   THINKING_LEVELS,
   type Policy,
 } from "./config.ts";
-import { DELEGATE_SYSTEM_NOTE, Notifier, alreadyDelivered, formatWaitBody } from "./notify.ts";
+import { DELEGATE_SYSTEM_NOTE, NOTIFY_CUSTOM_TYPE, Notifier, alreadyDelivered, formatWaitBody } from "./notify.ts";
 import { Runner, type DelegateRun } from "./runner.ts";
-import { fleetSnapshot, plain, widgetLines, widgetModel, widgetSegments } from "./fleet.ts";
+import { fleetSnapshot, fmtDuration, plain, widgetLines, widgetModel, widgetSegments } from "./fleet.ts";
 
 // pi-tui 由 pi 宿主以 ESM 别名提供（jiti 模块映射），createRequire 走的是 CJS 解析，看不到它——
 // 曾经因此一直 require 失败、/acp-fleet overlay 从没真正显示过。改用动态 import()，结果缓存在模块级；
@@ -97,6 +97,38 @@ function usageOf(run: DelegateRun): ToolRes["usage"] | undefined {
 /** 打开 /acp-fleet 的函数；命令与快捷键共用。 */
 type OpenFleet = (ctx: ExtensionContext) => Promise<void>;
 
+/**
+ * settle 等待的态势（index.ts 内部）。有活 run 且主模型要 settle 时，
+ * agent_before_settle handler 会阻塞到全部子代理终态，然后一次性投递完成通知。
+ *
+ * - aborted：Esc（TUI，经 onTerminalInput 拦截）或 ctx.abort()（RPC）置位；置位后
+ *   handler 立刻返回 undefined（不注入不 continue），让 pi 正常 settle——但不杀子代理，
+ *   与 acp_delegate_wait 对 abort 的语义一致（停止等待，保留后台）。
+ * - TUI 下才注册 input 监听：pi 1.8 的扩展快捷键不能覆写内置 Esc（app.interrupt 在
+ *   RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS 里，registerShortcut("escape") 会被
+ *   静默丢弃），而 onTerminalInput 的 handler 在输入分发的最前段、先于内置键绑定，
+ *   返回 { consume: true } 就能拦住这次 Esc。
+ * - inputUnsubscribe 是 pi-tui 返回的注销函数；等待结束/会话结束必须调，否则监听器常驻、
+ *   以后的 Esc 全部被吞。
+ */
+interface SettleWaitState {
+  active: boolean;
+  aborted: boolean;
+  /** TUI 的输入监听注销函数；rpc/print 下为 null。 */
+  inputUnsubscribe: (() => void) | null;
+  /**
+   * 中止信号的可等待句柄：Esc 置位 aborted 的同时 resolve 它，让阻塞在 runner.wait 上的 handler
+   * 立刻醒来。没有它，aborted 只是一个标志，handler 要等子代理自己跑完才会看到——Esc 就白按了
+   * （实测：Esc 后 handler 仍阻塞 40s 直到子代理结束）。
+   */
+  abortWake: Promise<void>;
+  abortResolve: (() => void) | null;
+}
+
+const HEARTBEAT_INTERVAL_MS = 60_000;
+/** pi 1.8.0 的 Esc 原始字节序列（无修饰键的裸 ESC）。非 Windows 终端发送 \x1b。 */
+const RAW_ESC = "\x1b";
+
 export default function (pi: ExtensionAPI) {
   const policy: Policy = resolvePolicy();
   const installed = installBuiltinAgents();
@@ -104,6 +136,9 @@ export default function (pi: ExtensionAPI) {
 
   // 通知管理器需要 runner，runner 的 onDone 又要通知——先用一个可变引用把它们接起来。
   let notifier: Notifier | null = null;
+  /** settle 等待的态势：在 pi 装配之后创建（见 const settle）。 */
+  const settle: SettleWaitState = { active: false, aborted: false, inputUnsubscribe: null, abortWake: Promise.resolve(), abortResolve: null };
+  // 注：引用 settle 的 agent_before_settle handler 在下面注册，两者都在本闭包内，无初始化顺序问题。
   const runner = new Runner(policy, {
     onStart: () => updateWidget(),
     onDone: (run) => {
@@ -128,10 +163,58 @@ export default function (pi: ExtensionAPI) {
   // 而"没有任务"时 render() 返回空行就够了，不占高度。
   let widgetTimer: ReturnType<typeof setInterval> | null = null;
   let widgetDirty = true; // 组件 render 缓存失效标记
-  /** 当前会话的 ExtensionUIContext（session_start 时存下）。setWidget/setStatus 只在 ctx.ui 上，不在 pi 上。 */
-  let widgetUi: Pick<ExtensionUIContext, "setWidget"> | null = null;
+  /**
+   * 当前会话的 ExtensionUIContext（session_start 时存下）。setWidget/setStatus 只在 ctx.ui 上，不在 pi 上。
+   * setStatus 的用途：settle 等待期间每 60s 写一条状态文本。RPC 下每次调用都产生一条
+   * extension_ui_request 协议记录（宿主把它当活动心跳）；TUI 下显示在 footer 状态栏。
+   */
+  let widgetUi: Pick<ExtensionUIContext, "setWidget" | "setStatus"> | null = null;
   /** TUI 组件的宿主句柄：有它就走 invalidate + requestRender，没有就走字符串数组。 */
   let widgetTui: { requestRender(): void } | null = null;
+
+  /** 心跳定时器：有活 run 时每 60s 一次（见 updateHeartbeat）。 */
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  /** 心跳/状态文本的起点：本波（连续有活 run 的时期）开始的时间。 */
+  let heartbeatStartedAt = 0;
+
+  /** 是否存在还没终态的 run（running 或排队）。 */
+  function hasLiveRuns(): boolean {
+    for (const r of runner.runs.values()) {
+      if (r.status === "running" || r.status === "queued") return true;
+    }
+    return false;
+  }
+
+  /**
+   * 心跳：只要有活 run 就每 60s 写一条 setStatus。
+   *
+   * 为什么需要它：RPC 宿主（如 nontica daemon）把"stdout 上有任何可解析协议记录"当活动信号，
+   * 主会话长静默（尤其 acp_delegate_wait 阻塞、settle 等待）期间会被误判卡死。
+   * setStatus 在 RPC 下每次调用都写一条 extension_ui_request，不进会话文件、不进 LLM 上下文；
+   * TUI 下只是 footer 状态栏的一行文本。没有 ui（print/json，hasUI=false）时整个心跳跳过。
+   */
+  function updateHeartbeat() {
+    if (!hasLiveRuns()) {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (heartbeatStartedAt !== 0) {
+        heartbeatStartedAt = 0;
+        widgetUi?.setStatus("acp-delegate", undefined); // 清除 footer 状态
+      }
+      return;
+    }
+    if (heartbeatStartedAt === 0) heartbeatStartedAt = Date.now();
+    if (!heartbeatTimer) {
+      heartbeatTimer = setInterval(() => {
+        if (!widgetUi) return;
+        const waited = fmtDuration(Date.now() - heartbeatStartedAt);
+        widgetUi.setStatus("acp-delegate", `等待 ${runner.activeCount + runner.queuedCount} 个子代理 · 已等 ${waited}`);
+      }, HEARTBEAT_INTERVAL_MS);
+      heartbeatTimer.unref?.(); // 不拖住进程退出；session_shutdown 时显式清掉
+    }
+  }
 
   /** 请求重绘：TUI 下让组件缓存失效并请求渲染；其它宿主改推字符串数组。 */
   function requestWidgetRender() {
@@ -150,8 +233,9 @@ export default function (pi: ExtensionAPI) {
     widgetUi.setWidget("acp-delegate", lines.length === 0 ? undefined : lines, { placement: "belowEditor" });
   }
 
-  /** 运行数变化（起跑/结束）时调：按需起停走秒定时器，并重绘。 */
+  /** 运行数变化（起跑/结束）时调：按需起停走秒定时器与心跳，并重绘。 */
   function updateWidget() {
+    updateHeartbeat();
     if (runner.activeCount === 0 && runner.queuedCount === 0) {
       if (widgetTimer) {
         clearInterval(widgetTimer);
@@ -434,6 +518,93 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("acp-fleet", { description: "查看本会话的子代理运行列表", handler: async (_args, ctx) => openFleet(ctx) });
   if (policy.fleetShortcut) pi.registerShortcut(policy.fleetShortcut as never, { description: "打开 acp-fleet", handler: openFleet });
 
+  // ── agent_before_settle：主模型要 settle 时等子代理终态，并接管完成通知的投递 ──
+  //
+  // 要解决的两个真实失效（都在 RPC 宿主 nontica daemon 下发现）：
+  //   A. 派发后不 wait：主模型拿到 runId 就结束本轮 → steer 队列为空 → pi 发 agent_settled →
+  //      宿主一收到就关 stdin → pi 关停 → session_shutdown 把还在跑的子代理连带杀掉，通知永远送不到。
+  //   B. wait 中被宿主打断：宿主的 idle 看门狗只认 stdout 协议记录，长静默（子代理还在跑）被误判卡死。
+  //
+  // 机制：有未投递的后台 run 时，本 handler 阻塞到它们全部终态，然后用 entries + continue:true
+  // 把完成通知作为新一轮的起点注入——pi 就不会发 agent_settled，宿主也不会关 stdin。
+  // 心跳另算：只要有活 run，updateHeartbeat() 每 60s 写一条 setStatus（RPC 下是 stdout 协议记录）。
+  pi.on("agent_before_settle", async (_event, ctx) => {
+    if (!notifier) return undefined;
+    // 零开销路径：没有需要本扩展出面的 run 就直接返回，不做任何事。
+    const all = [...runner.runs.values()];
+    const live = all.filter((r) => r.status === "running" || r.status === "queued");
+    const hasPendingNotification = all.some(
+      (r) =>
+        // 上一轮刚终态、flush 定时器还没来得及跑的 run：也接管过来，消除定时器与 settle 的竞态。
+        r.notifyQueued &&
+        !r.consumed &&
+        !r.injected &&
+        !r.readSuppressed &&
+        (r.status === "completed" || r.status === "failed" || r.status === "cancelled"),
+    );
+    if (live.length === 0 && !hasPendingNotification) return undefined;
+
+    // 接管投递：等待期间 enqueue() 只标记、不再起 flush 定时器；顺手撤掉可能在等待前刚挂上的定时器。
+    notifier.beginSettleWait();
+    settle.active = true;
+    settle.aborted = false;
+    settle.abortWake = new Promise<void>((resolve) => {
+      settle.abortResolve = resolve;
+    });
+    // TUI：把这次等待期间的 Esc 拦下来当"停止等待"，handler 及时退出、不杀子代理
+    // （与 acp_delegate_wait 对 abort 的语义一致）。rpc/print 没有键盘，不注册。
+    if (ctx.mode === "tui" && ctx.hasUI) {
+      settle.inputUnsubscribe = ctx.ui.onTerminalInput((data) => {
+        if (!settle.active || settle.aborted) return undefined;
+        // 裸 ESC 的原始字节序列。注意 Alt+键 也以 \x1b 开头，误按会当成中止——
+        // 后果与按 Esc 相同（放弃这次等待），可接受。
+        if (data === RAW_ESC) {
+          settle.aborted = true;
+          settle.abortResolve?.(); // 唤醒下面 Promise.race 里的等待
+          return { consume: true };
+        }
+        return undefined;
+      });
+    }
+    try {
+      if (live.length > 0) {
+        // 逐个等到终态。wait 的 ms 必填，传一个大时限兜底：终态时 run.waiter 会提前唤醒；
+        // 这个 24h 只是防御 waiter 丢失的 bug，别让主会话永远卡在 settle。timer 是 unref 的，不拖进程。
+        await Promise.race([
+          Promise.all(live.map((r) => runner.wait(r, 24 * 60 * 60_000))),
+          settle.abortWake, // Esc：不等了，立刻往下走（不杀子代理）
+        ]);
+      }
+    } finally {
+      settle.active = false;
+      settle.abortResolve = null;
+      if (settle.inputUnsubscribe) {
+        settle.inputUnsubscribe();
+        settle.inputUnsubscribe = null;
+      }
+      notifier.endSettleWait();
+    }
+    // 被中止：不注入不 continue，让 pi 正常 settle（pi 对 abort 的压制自会处理续跑）。
+    if (settle.aborted) return undefined;
+    // 等待结束，把待通知的 run（等待期间新终态的 + 等待前已入队的）一次性拼装投递。
+    const batch = notifier.settleBatch();
+    if (batch.length === 0) return undefined; // 全被 wait/read 抢走：不注入不 continue，避免空转一轮
+    const { content, runs } = notifier.compose(batch);
+    notifier.markInjected(runs);
+    return {
+      entries: [
+        {
+          type: "custom_message",
+          customType: NOTIFY_CUSTOM_TYPE,
+          content,
+          display: true,
+          details: { runs: runs.map((r) => r.runId) },
+        },
+      ],
+      continue: true,
+    };
+  });
+
   // ── 事件钩子 ───────────────────────────────────────────────────────────
   // widget 是会话级 UI：session_start 时装配，session_shutdown 时拆掉。
   // /new、/resume、/reload 都会走这对钩子（旧实例 shutdown → 新实例 start），不会留孤儿组件。
@@ -491,6 +662,18 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     notifier?.shutdown();
     runner.shutdownAll();
+    // settle 等待不可能还在跑（pi settle 之前不会走 shutdown），但防御式复位，别留态。
+    settle.active = false;
+    settle.aborted = false;
+    if (settle.inputUnsubscribe) {
+      settle.inputUnsubscribe();
+      settle.inputUnsubscribe = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    heartbeatStartedAt = 0;
     if (widgetTimer) {
       clearInterval(widgetTimer);
       widgetTimer = null;

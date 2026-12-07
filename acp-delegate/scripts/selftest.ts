@@ -225,6 +225,54 @@ eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, 
   eq("通知只含未取走的 run", sent[0]?.includes("del_b") && !sent[0]?.includes("del_a"), true);
   eq("已注入标记", [r1.injected, r2.injected], [undefined, true]);
 }
+// settle 协作：settleWaiting=true 时 enqueue 不触发 sendMessage，由 settle 路径统一拼装投递
+{
+  const sent: string[] = [];
+  const fakePi = { sendMessage: (m: { content: string }) => { sent.push(m.content); } } as never;
+  const mk = (id: string) => ({ runId: id, agent: "oracle", title: "t", status: "completed", exitCode: 0, outFile: "/x/" + id, state: { errors: [] }, stderrTail: "" }) as unknown as DelegateRun;
+  const r = mk("del_s1");
+  const runner = { runs: new Map([["del_s1", r]]), undelivered: () => [] } as unknown as Runner;
+  const n = new Notifier(fakePi, runner, resolvePolicy({}));
+  n.beginSettleWait();
+  eq("beginSettleWait 置位", n.settleWaiting, true);
+  n.enqueue(r);
+  eq("settleWaiting 时 enqueue 不触发 sendMessage", sent.length, 0);
+  eq("settleWaiting 时 notifyQueued 已标记", r.notifyQueued, true);
+  // 等待结束：batch 取出并标记，用 compose 拼装（措辞与 flush 一致）
+  const batch = n.settleBatch();
+  eq("settleBatch 拿到待投递 run", batch.map((x) => x.runId), ["del_s1"]);
+  eq("settleBatch 清 notifyQueued", r.notifyQueued, false);
+  const allConsumed = n.settleBatch(); // 已清过标记：第二次为空，调用方据此返回 undefined
+  eq("全部 consumed/已取走时 settleBatch 为空", allConsumed.length, 0);
+  const { content, runs } = n.compose(batch);
+  eq("compose 含 runId 与通知包裹", content.includes("del_s1") && content.includes("<acp_delegate_notifications>"), true);
+  eq("compose runs 覆盖 batch", runs.map((x) => x.runId), ["del_s1"]);
+  n.markInjected(runs);
+  eq("markInjected 标记", r.injected, true);
+  n.endSettleWait();
+  eq("endSettleWait 复位", n.settleWaiting, false);
+  // 复位后 enqueue 恢复常规路径：起定时器，flush 能投递
+  const r2 = mk("del_s2");
+  runner.runs.set("del_s2", r2);
+  n.enqueue(r2);
+  n.flush();
+  eq("endSettleWait 后 flush 正常投递", sent.length, 1);
+}
+// beginSettleWait 撤掉已挂的 flush 定时器：等待前刚入队的 run 不会被定时器抢先注入
+{
+  const sent: string[] = [];
+  const fakePi = { sendMessage: (m: { content: string }) => { sent.push(m.content); } } as never;
+  const mk = (id: string) => ({ runId: id, agent: "oracle", title: "t", status: "completed", exitCode: 0, outFile: "/x/" + id, state: { errors: [] }, stderrTail: "" }) as unknown as DelegateRun;
+  const r = mk("del_s3");
+  const runner = { runs: new Map([["del_s3", r]]), undelivered: () => [] } as unknown as Runner;
+  const n = new Notifier(fakePi, runner, resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_COALESCE_MS: "20" }));
+  n.enqueue(r); // 先常规入队（定时器 20ms 后触发）
+  n.beginSettleWait(); // settle 接管：定时器必须被撤掉
+  await new Promise((res) => setTimeout(res, 60));
+  eq("beginSettleWait 撤掉待触发的 flush", sent.length, 0);
+  eq("run 仍在待投递队列", r.notifyQueued && !r.injected, true);
+  n.endSettleWait();
+}
 // flush 发送失败：batch 与 lost 都要放回队列，不能丢
 {
   let fail = true;

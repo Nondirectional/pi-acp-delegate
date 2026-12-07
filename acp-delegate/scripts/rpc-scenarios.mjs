@@ -40,8 +40,8 @@ child.stdout.on("data", (d) => {
     if (!l) continue;
     let e;
     try { e = JSON.parse(l); } catch { continue; }
-    if (e.type !== "message_end") continue;
-    const m = e.message;
+    if (e.type !== "message_end" && e.type !== "entry_appended") continue;
+    const m = e.message ?? {};
     if (m.role === "assistant") {
       seen.turns++;
       const txt = (m.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("");
@@ -57,6 +57,11 @@ child.stdout.on("data", (d) => {
       seen.notify.push(String(m.content));
       log("NOTIFY", JSON.stringify(String(m.content).slice(0, 260)));
     }
+    // before_settle 路径的通知只发 entry_appended（见 rpc-async-test.mjs 头注释）
+    if (e.type === "entry_appended" && e.entry?.type === "custom_message" && e.entry?.customType === "acp-delegate-notify") {
+      seen.notify.push(String(e.entry.content));
+      log("NOTIFY entry_appended", JSON.stringify(String(e.entry.content).slice(0, 260)));
+    }
   }
 });
 const send = (o) => child.stdin.write(JSON.stringify(o) + "\n");
@@ -64,14 +69,17 @@ send({ type: "open", cwd });
 send({ type: "set_model", provider: "magpie", modelId: "group/light-models" });
 
 const prompts = {
-  cancel: `Call acp_delegate once with agent="oracle" and task="Run bash: sleep 90; then reply: NEVER". Do NOT wait. After the tool returns a runId, reply exactly: DISPATCHED and stop.`,
+  cancel: `Call acp_delegate once with agent="oracle" and task="Run bash: sleep 60; then reply: NEVER". Do NOT wait. As soon as the tool returns a runId, call acp_delegate_cancel({ runId }) with that runId, then reply exactly: CANCEL_SENT and stop.`,
   depth: `Call acp_delegate once with agent="oracle" and task="Run bash: echo X". Report the exact text the tool returned. Reply with one line and stop.`,
-  failed: `Call acp_delegate once with agent="oracle" and task="Run bash: this_will_fail_marker; exit now" and timeoutMinutes=1. Do NOT wait. After the tool returns a runId, reply exactly: DISPATCHED and stop.`,
+  // 失败场景靠硬时限制造：pi -p 子进程的退出码由子代理自己决定（bash 失败它照样 exit 0 汇报），
+  // 提示词没法可靠地让它非零退出；timeoutMinutes=1 + sleep 90 保证被异步硬时限（看门狗）杀掉 → failed。
+  failed: `Call acp_delegate once with agent="oracle" and task="Run bash: sleep 90 && echo NEVER; then reply: NEVER" and timeoutMinutes=1. Do NOT wait. After the tool returns a runId, reply exactly: DISPATCHED and stop.`,
 };
 send({ type: "prompt", message: prompts[scenario] });
 
 let cancelled = false;
-const timer = setTimeout(() => finish("TIMEOUT"), 200_000);
+// before_settle 接管后派发轮不会立刻结束，各场景的轮数比以前多；时限放宽到 300s
+const timer = setTimeout(() => finish("TIMEOUT"), 300_000);
 function finish(why) {
   clearTimeout(timer);
   console.log("\n==== 结果 ====");
@@ -101,20 +109,12 @@ function finish(why) {
     child.kill("SIGTERM"); process.exit(ok ? 0 : 1);
   }
 }
-// cancel 场景：等 DISPATCHED 后 3 秒发 cancel 指令（让子进程跑起来再杀）
-if (scenario === "cancel") {
-  const poll = setInterval(() => {
-    if (!cancelled && seen.turns >= 2) {
-      cancelled = true;
-      clearInterval(poll);
-      setTimeout(() => {
-        send({ type: "prompt", message: `Call acp_delegate_cancel({ runId: "${seen.runId}" }) now, then reply exactly: CANCEL_SENT and stop.` });
-      }, 3000);
-    }
-  }, 500);
-}
+// cancel 场景不再另发 prompt：RPC prompt 在 agent_before_settle 等待期间会排队到通知轮之后，
+// 到不了运行中的子代理。cancel 由首条 prompt 让主模型在派发轮内直接调用（见 prompts.cancel）。
 const poll2 = setInterval(() => {
   const done = seen.notify.length > 0 && seen.turns >= 2;
   if (scenario === "depth" && seen.toolResults.length > 0) { clearInterval(poll2); setTimeout(() => finish("done"), 1500); }
-  else if (scenario !== "depth" && done) { clearInterval(poll2); setTimeout(() => finish("done"), 4000); }
+  // cancel 场景：CANCELLED 通知注入后模型再回一轮（turns ≥ 3：派发+cancel 轮 / 通知轮）
+  else if (scenario === "cancel" && seen.notify.some((n) => /CANCELLED/.test(n)) && seen.turns >= 3) { clearInterval(poll2); setTimeout(() => finish("done"), 4000); }
+  else if (scenario !== "depth" && scenario !== "cancel" && done) { clearInterval(poll2); setTimeout(() => finish("done"), 4000); }
 }, 800);
