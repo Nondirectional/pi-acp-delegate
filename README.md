@@ -106,12 +106,16 @@ RPC 宿主（IDE、daemon、自己的客户端）通常是"一个任务拉一个
 
 一个没能覆盖的场景：宿主在 run 期间被取消/超时（任务级 deadline、用户取消、daemon 重连）仍会 SIGTERM pi，进而杀掉子代理——这超出扩展的控制范围，只能靠 `resumeFrom` 续跑。
 
-### 派发纪律（建议写进 AGENTS.md）
+### 派发纪律（建议写进 AGENTS.md；仅主会话适用）
+
+这一节的动作主体是**主会话（指挥官）**。子代理由主会话在 task 里显式交代规矩，自己不再派发；AGENTS.md 里只需保留一份，不必拆到各角色文件。
 
 - 任务必须**完整自包含**：子代理看不到主会话上下文，路径 / 目标 / 约束都要写全。
-- 禁止嵌套派发：在 task 里写明"不要再调用 acp_delegate / trellis_subagent"。扩展有深度上限兜底，但提示词是第一道防线。
+- 每次派发都在 task 首行附近写明：`禁止嵌套派发：不要调用 acp_delegate / trellis_subagent 再派子代理，全部工作由你自己完成。` 扩展有深度上限兜底，但提示词是第一道防线。
 - 独立任务在同一条消息里并行派发；`wait` 是唯一取结果途径，没有"查状态"工具，不要轮询。
 - 大任务给足时限：读 10+ 文件的评审 20 分钟很正常，默认 30 分钟够；超了用 `timeoutMinutes` 放宽。
+
+提示词分层的现状与后续计划见 [提示词分层](#提示词分层)。
 
 ## 同名工具冲突（装前必读）
 
@@ -157,6 +161,37 @@ subagent-models/index.ts   /submodel
 `scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume / widget 内容），需要能连到模型。
 `scripts/rpc-settle-test.mjs` 专门验证 RPC 宿主兼容性：客户端一收到 `agent_settled` 就关 stdin（模拟 nontica daemon），断言通知先于 settle 到达、新轮读到子代理结果、等待期间有 setStatus 心跳。
 `scripts/tui-widget-smoke.sh` 用 `script(1)` 起真正的 TUI 并抓 `PI_TUI_WRITE_LOG`，验 RPC 验不到的组件路径：位置、三种主题色、`/acp-fleet` overlay 能打开。
+
+## 提示词分层
+
+子代理是独立的 pi 进程，会加载与主会话相同的用户级 `AGENTS.md`、skills 和扩展，再加角色文件（`--append-system-prompt`）。实测一个只读角色的系统提示各 section 占比（pi 1.8，2026-12-08）：
+
+| section | 占比 | 来源 | 子代理是否需要 |
+|---|---|---|---|
+| skills | 43.8% | `~/.pi/agent/skills/*` | 只读角色用不到 |
+| project_context | 21.8% | 用户级 `AGENTS.md` 全文 | 约 2/3 是主会话专用的派发规则 |
+| docs | 14.0% | pi 内置 | 否 |
+| acp-delegate-notifications | 6.1% | 本扩展 `before_agent_start` | 否，且与“禁止嵌套派发”相悖 |
+| addendum | 5.7% | 角色文件 | 是 |
+
+目标形态是四层各归其位：
+
+| 层 | 位置 | 受众 |
+|---|---|---|
+| L0 通用规矩 | `~/.pi/agent/AGENTS.md` | 主 + 子 |
+| L1 派发纪律 | `~/.pi/agent/AGENTS.md`（标注“仅主会话”） | 仅主会话 |
+| L2 子代理守则 | 角色文件 `include` 的共享片段 | 仅子代理 |
+| L3 角色书 | `agents/<role>.md` | 该角色 |
+
+推进顺序：
+
+- [x] 阶段 0：修正 AGENTS.md 过期事实；标注受众；README 同步措辞
+- [ ] 阶段 1：子代理深度 >0 时不再注入 `acp-delegate-notifications` section（`index.ts` 的 `before_agent_start` 按 `PI_ACP_DELEGATE_DEPTH` 跳过；`currentDepth` 挪到 `config.ts` 便于自检）
+- [ ] 阶段 2：角色文件支持 `include:`，新增 `agents/_shared/subagent-conduct.md`（不再派发 / 只做范围内 / 汇报格式），`taskWithProtocol` 相应收窄
+- [ ] 阶段 3：AGENTS.md 移除面向子代理的重复条目，“扩展速查”移到本 README
+- [ ] 阶段 4（可选）：只读角色默认 `--no-skills`，角色 frontmatter `skills:` 转成显式 `--skill`
+
+约束：pi 的 `--no-context-files` 是全局开关，无法只关用户级 AGENTS.md 而保留项目级，所以只能“瘦身 + 角色文件 include”两招并用。
 
 ## License
 
