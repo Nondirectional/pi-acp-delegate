@@ -186,12 +186,21 @@ subagent-models/index.ts   /submodel
 推进顺序：
 
 - [x] 阶段 0：修正 AGENTS.md 过期事实；标注受众；README 同步措辞
-- [ ] 阶段 1：子代理深度 >0 时不再注入 `acp-delegate-notifications` section（`index.ts` 的 `before_agent_start` 按 `PI_ACP_DELEGATE_DEPTH` 跳过；`currentDepth` 挪到 `config.ts` 便于自检）
+- [x] 阶段 1：子代理深度 >0 时不再注入 `acp-delegate-notifications` section（`config.shouldInjectSystemNote`，`before_agent_start` 据此跳过）；子进程显式加载父进程那份扩展（见下）；`rpc-async-test.mjs` 新增断言 ⑤
 - [ ] 阶段 2：角色文件支持 `include:`，新增 `agents/_shared/subagent-conduct.md`（不再派发 / 只做范围内 / 汇报格式），`taskWithProtocol` 相应收窄
 - [ ] 阶段 3：AGENTS.md 移除面向子代理的重复条目，“扩展速查”移到本 README
 - [ ] 阶段 4（可选）：只读角色默认 `--no-skills`，角色 frontmatter `skills:` 转成显式 `--skill`
 
-约束：pi 的 `--no-context-files` 是全局开关，无法只关用户级 AGENTS.md 而保留项目级，所以只能“瘦身 + 角色文件 include”两招并用。
+约束：pi 的 `--no-context-files` 是全局开关，无法只关用户级 AGENTS.md 而保留项目级，所以只能"瘦身 + 角色文件 include"两招并用。
+
+### 子进程加载哪份扩展
+
+子代理进程用 `-e` 显式加载**父进程实际加载的那份**本包（按 `package.json` 的 `pi.extensions` 清单传入口文件），整棵派发树跑同一份代码。否则子进程走 pi 默认包发现，仓库工作区改了、git 安装副本没改时，会出现"主会话新代码、子代理旧代码"的错位（阶段 1 就是这样被端到端测试抓出来的）。
+
+两个细节：
+
+- `-e` 必须传入口文件而不是目录。pi 按 resolvedPath 给扩展去重，`-e <目录>` 与包管理器解析出的 `<目录>/index.ts` 是两个 key，同一份扩展会被加载两遍，同名工具让第二份整体加载失败。
+- 父进程自己是靠 `-e` 本包起的（开发态 `pi -e /path/to/acp-delegate`），说明机器上默认发现里还有一份安装副本，子进程必须 `-ne -e <仓库入口…>`，否则两份不同路径的同一扩展必撞。代价是开发态子进程没有 MCP 等其它扩展——与父用 `-ne` 起时一致。正常安装不受影响。
 
 ## License
 

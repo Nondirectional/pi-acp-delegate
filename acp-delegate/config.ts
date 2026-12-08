@@ -209,3 +209,34 @@ export function resolvePerCallTimeoutMs(raw: number | undefined, fallbackMs: num
   if (n === 0) return null;
   return Math.min(Math.floor(n * MINUTE), MAX);
 }
+
+// ── 嵌套深度 ───────────────────────────────────────────────────────────
+
+/** 当前进程的嵌套深度：主会话 0，子代理里是父深度+1（由 runner.buildChildEnv 写进 env）。 */
+export const DEPTH_ENV = "PI_ACP_DELEGATE_DEPTH";
+
+const DEPTH_RE = /^\d+$/;
+
+/**
+ * 读当前进程的嵌套深度。未设 / 空串 / 非数字一律当主会话（0），不抛错——
+ * 这个值来自我们自己写的 env，但手敲启动时也可能写错，不能因此让会话起不来。
+ * 传 env 是为了自检脚本可以注入假环境。
+ */
+export function currentDepth(env: NodeJS.ProcessEnv = process.env): number {
+  const v = env[DEPTH_ENV];
+  return v && DEPTH_RE.test(v) ? Number(v) : 0;
+}
+
+/** 是否运行在 acp_delegate 派出的子代理进程里。 */
+export function isSubagent(env: NodeJS.ProcessEnv = process.env): boolean {
+  return currentDepth(env) > 0;
+}
+
+/**
+ * 是否该把「完成通知说明」注入系统提示。只给主会话：子代理不等通知、也不再派发，
+ * 注进去只会在系统提示里暗示"你可以派发"，与禁止嵌套派发相悷。
+ * 单独成函数是为了自检能直接断言，不用拉起 pi。
+ */
+export function shouldInjectSystemNote(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !isSubagent(env);
+}

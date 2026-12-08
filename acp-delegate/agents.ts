@@ -159,6 +159,15 @@ export function extensionDir(): string {
 }
 
 /**
+ * 包根目录（含 package.json）。本包把两个扩展放在 <root>/acp-delegate 与 <root>/subagent-models，
+ * 所以包根就是 extensionDir() 的上一级；裸目录安装（没有 package.json）时也这么返回，
+ * 调用方（runner.packageExtensionEntries）读不到清单会自己兑底。
+ */
+export function packageDir(): string {
+  return dirname(extensionDir());
+}
+
+/**
  * 把随扩展发布的内置角色安装到用户级目录。
  * 已存在的文件不动——那是用户的定制，宁可让新版本的默认提示词"失效"，也不能覆盖用户改动。
  * 返回本次实际复制的文件名，便于启动时打一条日志。

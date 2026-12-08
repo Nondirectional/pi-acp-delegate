@@ -3,10 +3,13 @@
  *   node --import tsx scripts/selftest.ts   （没装 tsx 时用 pi 的 jiti：见下方 piSelftest）
  * 覆盖：配置解析、模型拼接、角色发现、事件解析、通知去重、闸门。
  */
-import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec } from "../config.ts";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec, currentDepth, isSubagent, shouldInjectSystemNote, DEPTH_ENV } from "../config.ts";
 import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates } from "../agents.ts";
 import { applyEventLine, newEventState, assistantText } from "../events.ts";
-import { Gate, taskTitle, buildChildEnv, buildPiArgs } from "../runner.ts";
+import { Gate, taskTitle, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
@@ -43,6 +46,18 @@ eq("env notifyIfRead", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_IF_READ: "always" 
 eq("env notifyIfRead 非法回退", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_IF_READ: "maybe" }).notifyIfRead, "skip");
 eq("env fleetShortcut 空串禁用", resolvePolicy({ PI_ACP_DELEGATE_FLEET_SHORTCUT: "" }).fleetShortcut, "");
 eq("env notifyCoalesceMs", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_COALESCE_MS: "50" }).notifyCoalesceMs, 50);
+// 阶段 1：嵌套深度解析 + 系统提示注入守卫（子代理不该被告知"你可以派发"）
+eq("depth 未设 → 0", currentDepth({}), 0);
+eq("depth 空串 → 0", currentDepth({ [DEPTH_ENV]: "" }), 0);
+eq("depth 非数字 → 0", currentDepth({ [DEPTH_ENV]: "abc" }), 0);
+eq("depth 负数 → 0", currentDepth({ [DEPTH_ENV]: "-1" }), 0);
+eq("depth 子代理 1", currentDepth({ [DEPTH_ENV]: "1" }), 1);
+eq("depth 孙代理 2", currentDepth({ [DEPTH_ENV]: "2" }), 2);
+eq("isSubagent 主会话 false", isSubagent({}), false);
+eq("isSubagent 子代理 true", isSubagent({ [DEPTH_ENV]: "1" }), true);
+eq("系统提示说明：主会话注入", shouldInjectSystemNote({}), true);
+eq("系统提示说明：子代理不注入", shouldInjectSystemNote({ [DEPTH_ENV]: "1" }), false);
+eq("系统提示说明：非法深度值不误判为子代理", shouldInjectSystemNote({ [DEPTH_ENV]: "x" }), true);
 
 // agents
 installBuiltinAgents();
@@ -197,6 +212,9 @@ eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, 
   eq("child env depth", env.PI_ACP_DELEGATE_DEPTH, "2");
   eq("child env maxDepth 是数字", env.PI_ACP_DELEGATE_MAX_DEPTH, "2");
   eq("child env 清掉父 session id", env.PI_SESSION_ID, undefined);
+  // runner 写的 env 必须能被 config 读回并判为子代理：这是「子代理不注入通知说明」成立的前提
+  eq("child env 回读 depth = 2", currentDepth(env), 2);
+  eq("child env 判为子代理（不注入系统提示说明）", shouldInjectSystemNote(env), false);
 // argv 必须带 --session：新 run 用 runId 同名文件，续跑用旧文件。
 // （曾经因为 SpawnSpec.sessionFile 被删、spawn 没把 run.sessionFile 传回去，新 run 静默落到默认 session 目录，resume 链路断）
 {
@@ -206,6 +224,42 @@ eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, 
   const a2 = buildPiArgs({ ...base, resumeSessionFile: "/tmp/del_old.session.jsonl" }, "/tmp/del_b.session.jsonl");
   eq("续跑 argv 的 --session 是旧文件", a2[a2.indexOf("--session") + 1] === "/tmp/del_old.session.jsonl", true);
   eq("不带 --session-dir（已废弃用法）", a2.includes("--session-dir"), false);
+  // 子代理显式加载父进程那份扩展：整棵派发树跑同一份代码（否则仓库改了、子代理还在跑 git 安装副本）
+  eq("未指定 selfPackageDir 时不加 -e", a1.includes("-e"), false);
+  const a3 = buildPiArgs({ ...base, selfPackageDir: "/repo" }, "/tmp/del_c.session.jsonl");
+  // selfPackageDir 读的是磁盘上的 package.json；selftest 跑在 /tmp 的镜像里没有清单，
+  // 所以由 selftest.sh 用 ACP_DELEGATE_PKG_ROOT 把真实包根传进来（没传就跳过这段）
+  const REPO = process.env.ACP_DELEGATE_PKG_ROOT;
+  if (REPO && existsSync(join(REPO, "package.json"))) {
+    const entries = packageExtensionEntries(REPO);
+    eq("包清单 pi.extensions → 两个入口的绝对路径", entries.sort(), [join(REPO, "acp-delegate/index.ts"), join(REPO, "subagent-models/index.ts")].sort());
+    eq("-e 传的是入口文件而不是目录（目录会与默认发现重复加载、撞同名工具）", entries.every((f) => f.endsWith(".ts")), true);
+    // 正常安装（父不是靠 -e 本包起的）：只加 -e，不关默认发现，MCP/skills/其它扩展照常
+    const args = extensionArgsForChild(REPO, ["pi", "--mode", "rpc"]);
+    eq("正常安装：-e 参数成对", args.filter((x) => x === "-e").length, 2);
+    eq("正常安装：不带 -ne", args.includes("-ne") || args.includes("--no-extensions"), false);
+    // 开发态（父用 -e 本包入口起的，机器上还有一份安装副本）：必须 -ne，否则两份不同路径撞同名工具
+    const E = join(REPO, "acp-delegate/index.ts");
+    const dev = extensionArgsForChild(REPO, ["node", "cli.js", "-ne", "-e", E, "--mode", "rpc"]);
+    eq("开发态：-ne 在最前", dev.slice(0, 1), ["-ne"]);
+    eq("开发态：仍传全部入口", dev.slice(1), ["-e", E, "-e", join(REPO, "subagent-models/index.ts")]);
+    eq("开发态判定：-e 给目录也算", extensionLoadedViaArgv(REPO, ["pi", "-e", join(REPO, "acp-delegate")]), true);
+    eq("开发态判定：--extension 长选项也算", extensionLoadedViaArgv(REPO, ["pi", "--extension", E]), true);
+    eq("开发态判定：-e 指向别的包不算", extensionLoadedViaArgv(REPO, ["pi", "-e", "/other/pkg/index.ts"]), false);
+    eq("开发态判定：-e 是最后一个参数没有值，不越界", extensionLoadedViaArgv(REPO, ["pi", "-e"]), false);
+    eq("凑不出入口时返回空（走默认发现）", extensionArgsForChild("/nonexistent/pkg", ["pi", "-e", "/nonexistent/pkg/index.ts"]), []);
+  }
+  // 没有清单：兑底 <dir>/index.ts；连兑底都没有 → 空数组，让子进程走默认发现
+  const bare = join(tmpdir(), "acpdlg-selftest-bare");
+  mkdirSync(bare, { recursive: true });
+  eq("无 package.json 且无 index.ts → 空（走默认发现）", packageExtensionEntries(bare), []);
+  writeFileSync(join(bare, "index.ts"), "export default () => {};\n");
+  eq("无 package.json 但有 index.ts → 兑底入口", packageExtensionEntries(bare), [join(bare, "index.ts")]);
+  writeFileSync(join(bare, "package.json"), JSON.stringify({ pi: { extensions: ["./a.ts"] } }));
+  eq("清单里的入口文件不存在 → 不传", packageExtensionEntries(bare), [join(bare, "index.ts")]);
+  rmSync(bare, { recursive: true, force: true });
+  const a0 = buildPiArgs({ ...base, selfPackageDir: "/nonexistent/pkg" }, "/tmp/del_0.session.jsonl");
+  eq("凑不出入口时 argv 不加 -e（回退到默认发现）", a0.includes("-e"), false);
 }
 }
 

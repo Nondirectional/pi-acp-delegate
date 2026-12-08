@@ -16,7 +16,7 @@
  * 用法：node scripts/rpc-async-test.mjs [role] [task]
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -85,14 +85,38 @@ send({
 });
 
 const timer = setTimeout(() => finish("TIMEOUT"), limit);
+
+/**
+ * ⑤ 提示词下沉（阶段 1）：子代理的系统提示里不该有 acp-delegate-notifications section。
+ * 子代理进程同样加载了本扩展，但 before_agent_start 在深度 >0 时必须跳过注入——
+ * 那段说明讲的是"怎么等通知、怎么重派失败 run"，全是主会话的事，还会暗示子代理可以派发。
+ * 从工具结果里的 .out 路径推出同名 .session.jsonl，读它的 system message sections。
+ */
+function subagentSystemSections() {
+  const out = seen.toolResult.match(/结果文件: (\S+\.out)/)?.[1];
+  if (!out) return null;
+  const session = out.replace(/\.out$/, ".session.jsonl");
+  try {
+    for (const line of readFileSync(session, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e.message?.role === "system" && e.message.sections) return Object.keys(e.message.sections);
+    }
+  } catch { /* 还没落盘 */ }
+  return null;
+}
 function finish(why) {
   clearTimeout(timer);
-  const ok = seen.toolResult && seen.dispatched && seen.notify && seen.secondTurn;
+  const sections = subagentSystemSections();
+  const noNotifySection = sections !== null && !sections.includes("acp-delegate-notifications");
+  const ok = seen.toolResult && seen.dispatched && seen.notify && seen.secondTurn && noNotifySection;
   console.log("\n==== 结果 ====");
   console.log("① 异步立即返回 runId:", !!seen.toolResult);
   console.log("② 第一轮 DISPATCHED:", seen.dispatched);
   console.log("③ 完成通知注入:", !!seen.notify);
   console.log("④ 通知触发第二轮:", seen.secondTurn);
+  console.log("⑤ 子代理系统提示无 acp-delegate-notifications:", noNotifySection, sections ? `sections=${sections.join(",")}` : "(子会话未落盘)");
   if (stderr.trim()) console.log("stderr:\n" + stderr.trim());
   console.log(ok ? "PASS" : `FAIL (${why})`);
   child.kill("SIGTERM");

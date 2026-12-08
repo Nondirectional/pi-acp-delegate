@@ -32,4 +32,5 @@ ln -sfn "$PI_PKG/node_modules/@earendil-works/pi-tui" "$WORK/node_modules/@earen
 cp -r "$HERE/agents" "$WORK/agents"
 
 cd "$WORK"
-exec node --experimental-transform-types --no-warnings scripts/selftest.ts
+# 真实包根（镜像里没有 package.json）：给 selftest 验"子进程 -e 入口清单"那段用
+ACP_DELEGATE_PKG_ROOT="$(dirname "$HERE")" exec node --experimental-transform-types --no-warnings scripts/selftest.ts

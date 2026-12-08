@@ -24,11 +24,12 @@ import type { DelegateRun, Runner } from "./runner.ts";
 
 export const NOTIFY_CUSTOM_TYPE = "acp-delegate-notify";
 
-/** 注入到系统提示里的一段固定说明，让模型知道通知长什么样、该怎么对待。 */
+/** 注入到系统提示里的一段固定说明，让模型知道通知长什么样、该怎么对待。只注入主会话（见 index.ts 的 before_agent_start）。 */
 export const DELEGATE_SYSTEM_NOTE = `
-ACP_DELEGATE NOTIFICATIONS（子代理派发）
+ACP_DELEGATE NOTIFICATIONS（子代理派发；仅主会话适用）
 本会话可以用 acp_delegate 把任务交给后台子代理。没有"查状态"工具——取结果只能用 acp_delegate_wait({ runId })，
 它会阻塞到 run 结束或超时。不要轮询。
+角色选型、task 必须自包含、禁止嵌套派发等派发纪律见 AGENTS.md 的「子代理派发」节；每次派发都要在 task 里写明不得再派子代理。
 后台 run 结束后会自动注入一条完成通知，它们：
 - 以 "[acp_delegate completed] **<角色>** (runId <id>, exit <code>)" 这样的头开始；失败的是 "[acp_delegate FAILED ⚠️]"。
   都是系统通知，不是用户消息。

@@ -25,11 +25,13 @@ import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earend
 
 import { discoverAgents, findAgent, formatAgentList, installBuiltinAgents, type AgentConfig } from "./agents.ts";
 import {
+  currentDepth,
   formatModelArg,
   resolvePerCallTimeoutMs,
   resolvePolicy,
   resolveRunModel,
   resolveWaitTimeoutMs,
+  shouldInjectSystemNote,
   THINKING_LEVELS,
   type Policy,
 } from "./config.ts";
@@ -49,14 +51,6 @@ const tuiReady: Promise<PiTui | null> = import("@earendil-works/pi-tui").then(
 /** 同步读缓存；没加载完或拿不到返回 null。 */
 function piTui(): PiTui | null {
   return tui;
-}
-
-const DEPTH_RE = /^\d+$/;
-
-/** 当前进程的嵌套深度：主会话 0，子代理里是父深度+1（由 runner 写进 env）。 */
-function currentDepth(): number {
-  const v = process.env.PI_ACP_DELEGATE_DEPTH;
-  return v && DEPTH_RE.test(v) ? Number(v) : 0;
 }
 
 /** 一次性宿主（print/json/SDK）没有"后台"可言，异步会自动降级为同步。 */
@@ -435,12 +429,19 @@ export default function (pi: ExtensionAPI) {
   // ── 系统提示附录：让模型懂通知的规矩 ─────────────────────────────────
   // 用 sections 而不是返回 systemPrompt：pi 会按 section 做 diff 与前缀缓存，
   // 返回整段 systemPrompt 则每轮都是一次 cache miss（见 extensions.md before_agent_start）。
-  pi.on("before_agent_start", (event) => {
-    const opts = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
-    if (!opts) return;
-    opts.sections ??= {};
-    opts.sections["acp-delegate-notifications"] = DELEGATE_SYSTEM_NOTE;
-  });
+  //
+  // 只给主会话：子代理进程同样加载了本扩展，但它的职责是把活干完、把结论写在最终回复里，
+  // 既不该等谁的通知，更不该再派子代理。把这段注进去等于在系统提示里告诉它"你可以派发"，
+  // 与「禁止嵌套派发」正面打架（实测子代理系统提示里它占 6%），所以深度 >0 一律跳过。
+  // 角色文件（agents/*.md）里的行为约束才是子代理该看的那份。
+  if (shouldInjectSystemNote()) {
+    pi.on("before_agent_start", (event) => {
+      const opts = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions;
+      if (!opts) return;
+      opts.sections ??= {};
+      opts.sections["acp-delegate-notifications"] = DELEGATE_SYSTEM_NOTE;
+    });
+  }
 
   // ── 通知在 TUI 里的渲染：去掉外层标签，状态行上色 ─────────────────────
   pi.registerMessageRenderer("acp-delegate-notify", (message, _opts, theme) => {

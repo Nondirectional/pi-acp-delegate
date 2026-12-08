@@ -18,11 +18,12 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 
 import type { Policy } from "./config.ts";
+import { packageDir } from "./agents.ts";
 import { applyEventLine, finalizeOut, newEventState, type EventState } from "./events.ts";
 
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -88,6 +89,13 @@ export interface SpawnSpec {
   sync: boolean;
   /** 嵌套深度上限，传播给子进程，让整棵派发树用同一个上限。 */
   maxDepth: number;
+  /**
+   * 父进程实际加载的包根目录（含 package.json），子进程据此用 -e 显式加载同一份扩展，
+   * 让整棵派发树跑同一份代码。不传则子进程走 pi 默认包发现，可能加载到另一份副本
+   * （仓库工作区改了、git 安装副本没改），出现"主会话是新代码、子代理是旧代码"的错位。
+   * create() 默认填 packageDir()。
+   */
+  selfPackageDir?: string;
 }
 
 export interface LaunchOptions {
@@ -164,6 +172,8 @@ export function resolvePiCli(): { command: string; args: string[] } {
  */
 export function buildPiArgs(spec: SpawnSpec, sessionFile?: string): string[] {
   const args = ["--mode", "json", "-p"];
+  // 显式加上父进程加载的这份扩展，整棵派发树跑同一份代码（见 extensionArgsForChild）
+  if (spec.selfPackageDir) args.push(...extensionArgsForChild(spec.selfPackageDir));
   // 续跑用旧文件（pi 会加载旧对话并追加）；新 run 用 create() 里按 runId 生成的路径
   const session = spec.resumeSessionFile ?? sessionFile;
   if (session) args.push("--session", session);
@@ -184,6 +194,61 @@ export function buildChildEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
   env.PI_ACP_DELEGATE_MAX_DEPTH = String(spec.maxDepth);
   if (spec.childSync) env.PI_ACP_DELEGATE_FORCE_SYNC = "1";
   return env;
+}
+
+/**
+ * 子进程加载本扩展的 -e 参数（见 SpawnSpec.selfPackageDir）。
+ *
+ * 两件事：
+ *
+ * 1. 传**入口文件**而不是目录。pi 对扩展按 resolvedPath 去重，但 `-e <目录>` 与包管理器从
+ *    package.json 解析出的 `<目录>/index.ts` 是两个不同的 key，同一份扩展会被加载两遍，同名工具
+ *    让第二份整体加载失败（实测生产形态也会炸：`Tool "acp_delegate" conflicts with <同一路径>`）。
+ *    传入口文件则与默认发现命中同一 key，只加载一次，MCP / 其它扩展照常。
+ *
+ * 2. 开发态加 `-ne`。父进程自己是靠 `-e <本包某入口>` 加载的（pi -e /path/to/acp-delegate 起的），
+ *    说明机器上默认发现里还有另一份安装副本；子进程若同时拿到"仓库入口 + 默认发现"就是两份不同
+ *    路径的同一扩展，必撞。只能 `-ne -e <仓库入口…>`：子进程只跑父这份扩展，其它扩展丢失——
+ *    开发态可接受，且与父用 `-ne` 起时行为一致。判定依据就是 process.argv 里的 -e 是否指向本包。
+ *
+ * 入口清单以 package.json 的 pi.extensions 为准（本包有两个扩展入口）；读不到清单时退回
+ * `<dir>/index.ts`；一个入口都凑不出来就返回空数组，让子进程走默认发现（旧行为）。
+ */
+export function extensionArgsForChild(pkgDir: string, argv: string[] = process.argv): string[] {
+  const files = packageExtensionEntries(pkgDir);
+  if (files.length === 0) return [];
+  const dev = extensionLoadedViaArgv(pkgDir, argv);
+  return [...(dev ? ["-ne"] : []), ...files.flatMap((f) => ["-e", f])];
+}
+
+/** 父进程的 argv 里有没有指向 pkgDir 之内的 -e / --extension（目录或入口文件都算）。 */
+export function extensionLoadedViaArgv(pkgDir: string, argv: string[] = process.argv): boolean {
+  const root = resolve(pkgDir);
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] !== "-e" && argv[i] !== "--extension") continue;
+    const p = resolve(argv[i + 1]);
+    if (p === root || p.startsWith(root + sep) || dirname(p) === root) return true;
+  }
+  return false;
+}
+
+/** 读包清单 pi.extensions，解析成绝对路径；只保留实际存在的文件。 */
+export function packageExtensionEntries(pkgDir: string): string[] {
+  const out: string[] = [];
+  try {
+    const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf-8")) as { pi?: { extensions?: unknown } };
+    const list = Array.isArray(manifest.pi?.extensions) ? manifest.pi!.extensions : [];
+    for (const e of list) {
+      if (typeof e !== "string" || !e) continue;
+      const p = resolve(pkgDir, e);
+      if (existsSync(p)) out.push(p);
+    }
+  } catch {
+    // 没有 package.json 或不是合法 JSON：走下面的兜底
+  }
+  if (out.length > 0) return out;
+  const fallback = join(pkgDir, "index.ts");
+  return existsSync(fallback) ? [fallback] : [];
 }
 
 /** 给任务文本加一段简短的身份说明放最前面，告诉子代理它是谁、结果怎么交付。 */
@@ -281,6 +346,8 @@ export class Runner {
 
   /** 创建 run 记录并进入闸门。返回的 run 可能是 running 也可能是 queued。 */
   create(spec: SpawnSpec, opts: LaunchOptions): DelegateRun {
+    // 子代理跑父进程加载的这份代码，而不是让子进程自己再发现一遍（见 SpawnSpec.selfPackageDir）
+    spec = { ...spec, selfPackageDir: spec.selfPackageDir ?? packageDir() };
     const runId = newRunId();
     const outFile = join(outDir(), `${runId}.out`);
     const activityFile = join(outDir(), `${runId}.activity`);
