@@ -13,6 +13,13 @@
  * 内置的 5 个角色（reviewer / researcher / worker / planner / oracle）随扩展一起发布在
  * extensions/acp-delegate/agents/ 下；首次加载时**复制**到用户级目录（已存在则不覆盖，
  * 用户可能已经按自己习惯改过）。
+ *
+ * include（提示词分层 L2）：frontmatter 可写 `include: [片段名, …]`，把共享守则片段拼进
+ * 系统提示词（拼在角色书正文**之前**——角色书更具体，离 task 更近）。片段按名字依次在
+ * 两处找：角色文件所在目录的 `_shared/<名字>.md`（项目级/用户级可覆盖包内默认），
+ * 找不到再找包内的 `agents/_shared/<名字>.md`；都没有就告警并跳过，不抛错。
+ * 片段放在 `_shared/` 子目录而不是顶层：角色发现只扫顶层 `.md`，`_shared/` 天然不会被
+ * 误当成角色；安装时由 installSharedFragments 单独同步（内容不同才写，始终以包内为准）。
  */
 
 import {
@@ -22,6 +29,7 @@ import {
   readdirSync,
   readFileSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,20 +50,55 @@ export interface AgentConfig {
   model?: string;
   /** 默认思考等级。 */
   thinking?: string;
+  /** frontmatter 声明引入的共享片段名（提示词分层 L2），自检断言用；undefined = 没写 include。 */
+  include?: string[];
   /** 系统提示词正文。 */
   systemPrompt: string;
   source: "user" | "project";
   filePath: string;
 }
 
-/** frontmatter 的 tools 两种合法写法：`tools: read, bash` 或 `tools: [read, bash]`。 */
-function parseToolList(value: unknown): string[] | undefined {
+/**
+ * frontmatter 名单的两种合法写法：`tools: read, bash` / `include: [a, b]` 或 `include: a`。
+ * tools 和 include 的格式要求相同，共用这一个解析器。
+ */
+function parseNameList(value: unknown): string[] | undefined {
   const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
-  const tools = raw
+  const names = raw
     .filter((t): t is string => typeof t === "string")
     .map((t) => t.trim())
     .filter(Boolean);
-  return tools.length > 0 ? tools : undefined;
+  return names.length > 0 ? names : undefined;
+}
+
+/**
+ * 把 include 名单展开成拼好的片段文本（提示词分层 L2）。
+ * 纯函数、只读：每个名字先找 roleDir/_shared/<名字>.md（用户级/项目级可覆盖包内默认），
+ * 再找 pkgAgentsDir/_shared/<名字>.md（包内默认）；取文件全文直接用（片段不是角色，
+ * 就算误写了 frontmatter 也无妨，反正不会被当角色解析）。多个片段按 include 顺序用空行拼。
+ * 找不到的名字：warn 一次并跳过，不抛错——片段缺失不该让角色整个不可用。
+ */
+export function resolveIncludes(
+  names: string[],
+  roleDir: string,
+  pkgAgentsDir: string,
+  warn: (msg: string) => void,
+): string {
+  const parts: string[] = [];
+  for (const n of names) {
+    const candidates = [join(roleDir, "_shared", `${n}.md`), join(pkgAgentsDir, "_shared", `${n}.md`)];
+    const hit = candidates.find(existsSync);
+    if (!hit) {
+      warn(`[acp-delegate] 角色 include "${n}" 未找到：已查找 ${candidates.join("、")}`);
+      continue;
+    }
+    try {
+      parts.push(readFileSync(hit, "utf-8"));
+    } catch (e) {
+      warn(`[acp-delegate] 读取 include "${n}"（${hit}）失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return parts.join("\n\n");
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
@@ -83,15 +126,20 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
       console.error(`[acp-delegate] 跳过角色文件 ${filePath}：frontmatter 缺 name 或 description`);
       continue;
     }
+    const tools = parseNameList(frontmatter.tools);
+    const include = parseNameList(frontmatter.include);
     const agent: AgentConfig = {
       name: frontmatter.name.trim(),
       description: frontmatter.description.trim(),
-      systemPrompt: body.trim(),
+      // include 片段拼在角色书正文之前（守则是通用底座，角色书更具体、离 task 更近）
+      systemPrompt: [resolveIncludes(include ?? [], dir, join(extensionDir(), "agents"), console.error), body.trim()]
+        .filter(Boolean)
+        .join("\n\n"),
       source,
       filePath,
     };
-    const tools = parseToolList(frontmatter.tools);
     if (tools) agent.tools = tools;
+    if (include) agent.include = include;
     if (typeof frontmatter.model === "string" && frontmatter.model.trim()) agent.model = frontmatter.model.trim();
     if (typeof frontmatter.thinking === "string") {
       const t = normalizeThinking(frontmatter.thinking);
@@ -194,4 +242,37 @@ export function installBuiltinAgents(): string[] {
     }
   }
   return installed;
+}
+
+/**
+ * 把包内共享片段（agents/_shared/*.md）同步到用户级目录（默认 ~/.pi/agent/agents/_shared/）。
+ *
+ * 策略与角色文件（installBuiltinAgents）不同：片段是扩展的内部实现细节，用户没有理由改它，
+ * 所以**始终以包内为准**——但只在内容不同（Buffer 逐字节比较）时才写，避免每次启动都动文件
+ * （启动日志里只出现真正写了的文件，而不是每天都刷一条“已同步”）。
+ * dstDir 供自检传入临时目录，不碰真实的 ~/.pi。
+ */
+export function installSharedFragments(dstDir: string = join(getAgentDir(), "agents", "_shared")): string[] {
+  const src = join(extensionDir(), "agents", "_shared");
+  const written: string[] = [];
+  if (!isDir(src)) return written;
+  try {
+    mkdirSync(dstDir, { recursive: true });
+  } catch {
+    return written;
+  }
+  for (const name of readdirSync(src).sort()) {
+    if (!name.endsWith(".md")) continue;
+    const target = join(dstDir, name);
+    try {
+      const pkg = readFileSync(join(src, name));
+      // 内容相同就跳过：返回值只含真正写了的文件，启动日志才有意义
+      if (existsSync(target) && pkg.equals(readFileSync(target))) continue;
+      writeFileSync(target, pkg);
+      written.push(name);
+    } catch (e) {
+      console.error(`[acp-delegate] 同步共享片段 ${name} 失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return written;
 }

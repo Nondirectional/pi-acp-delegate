@@ -60,7 +60,9 @@ acp_delegate_cancel({ runId: "del_xxx" })                  → 取消
 | `oracle` | 同上 | 方案选型 / 排错思路 |
 | `worker` | pi 完整默认工具集 | 改代码、跑命令 |
 
-角色文件在 `~/.pi/agent/agents/<role>.md`：frontmatter 写 `name / description / tools / model / thinking`，正文是系统提示词。**项目级** `.pi/agents/<role>.md` 同名覆盖用户级。
+角色文件在 `~/.pi/agent/agents/<role>.md`：frontmatter 写 `name / description / include / tools / model / thinking`，正文是系统提示词。**项目级** `.pi/agents/<role>.md` 同名覆盖用户级。
+
+frontmatter 支持 `include: [name, …]`：把共享提示词片段拼进系统提示词（拼在角色书正文之前）。片段按名字依次在角色文件同目录的 `_shared/<name>.md` 找（项目级/用户级可覆盖包内默认），找不到再找包内 `agents/_shared/`；都没有就告警并跳过，不抛错。内置 5 角色都 include 了 `subagent-conduct`（子代理通用守则：禁止再派发 / 只做范围内 / 汇报格式等）。安装时包内 `agents/_shared/*.md` 会同步到 `~/.pi/agent/agents/_shared/`——始终以包内为准，只在内容不同时才写；角色文件则是存在不覆盖，两者策略不同。
 
 工具白名单是护栏不是安全边界——`bash` 理论上能写文件，角色提示词里明确禁止了，但别把它当沙箱。
 
@@ -187,7 +189,7 @@ subagent-models/index.ts   /submodel
 
 - [x] 阶段 0：修正 AGENTS.md 过期事实；标注受众；README 同步措辞
 - [x] 阶段 1：子代理深度 >0 时不再注入 `acp-delegate-notifications` section（`config.shouldInjectSystemNote`，`before_agent_start` 据此跳过）；子进程显式加载父进程那份扩展（见下）；`rpc-async-test.mjs` 新增断言 ⑤
-- [ ] 阶段 2：角色文件支持 `include:`，新增 `agents/_shared/subagent-conduct.md`（不再派发 / 只做范围内 / 汇报格式），`taskWithProtocol` 相应收窄
+- [x] 阶段 2：角色文件支持 `include: [name, …]`（`agents.resolveIncludes`），新增 `agents/_shared/subagent-conduct.md`（禁止再派发 / 只做范围内 / 汇报格式等通用守则），5 个内置角色都 include 它并删掉了重复句子；`installSharedFragments` 把包内 `_shared/` 同步到用户级目录（始终以包内为准，内容不同才写）；`taskWithProtocol` 收窄为只剩随调用变化的交付方式一句
 - [ ] 阶段 3：AGENTS.md 移除面向子代理的重复条目，“扩展速查”移到本 README
 - [ ] 阶段 4（可选）：只读角色默认 `--no-skills`，角色 frontmatter `skills:` 转成显式 `--skill`
 

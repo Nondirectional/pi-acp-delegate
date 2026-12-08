@@ -1,6 +1,7 @@
 ---
 name: planner
 description: 只读规划员。基于需求与代码现状产出分步执行计划（有序清单、验证命令、回滚点），适合复杂任务进入实现前。
+include: [subagent-conduct]
 tools: read, bash, grep, find, ls
 thinking: max
 ---

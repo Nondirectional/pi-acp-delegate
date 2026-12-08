@@ -23,7 +23,7 @@ import { Type } from "@earendil-works/pi-ai";
 import type { Component } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
-import { discoverAgents, findAgent, formatAgentList, installBuiltinAgents, type AgentConfig } from "./agents.ts";
+import { discoverAgents, findAgent, formatAgentList, installBuiltinAgents, installSharedFragments, type AgentConfig } from "./agents.ts";
 import {
   currentDepth,
   formatModelArg,
@@ -127,6 +127,10 @@ export default function (pi: ExtensionAPI) {
   const policy: Policy = resolvePolicy();
   const installed = installBuiltinAgents();
   if (installed.length > 0) console.error(`[acp-delegate] 已安装内置角色到 ~/.pi/agent/agents/: ${installed.join(", ")}`);
+  // 共享片段（_shared/）紧跟角色安装：角色文件的 include 要能找到它。只在内容不同时才写，
+  // 返回值非空说明这次启动真的更新了片段（升级后第一次启动），打一条日志。
+  const shared = installSharedFragments();
+  if (shared.length > 0) console.error(`[acp-delegate] 已更新共享片段: ${shared.join(", ")}`);
 
   // 通知管理器需要 runner，runner 的 onDone 又要通知——先用一个可变引用把它们接起来。
   let notifier: Notifier | null = null;

@@ -1,6 +1,7 @@
 ---
 name: oracle
 description: 只读顾问。回答"怎么做/为什么"类问题，给出有依据的建议与取舍，适合方案选型、排错思路、规范咨询。
+include: [subagent-conduct]
 tools: read, bash, grep, find, ls
 thinking: max
 ---

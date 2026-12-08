@@ -1,6 +1,7 @@
 ---
 name: researcher
 description: 只读代码库调研员。定位实现、梳理调用链、对比方案，产出带 file:line 的事实性结论，适合开工前的代码探索。
+include: [subagent-conduct]
 tools: read, bash, grep, find, ls
 thinking: max
 ---

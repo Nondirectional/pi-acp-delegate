@@ -122,10 +122,13 @@ export function newRunId(): string {
   return `del_${t}_${r}`;
 }
 
-/** 任务标题：跳过 "Active task:" 这类协议行，取第一行正文，截 80 字。 */
+/** 任务标题：跳过协议行（显式 "Active task:" 标记，以及 taskWithProtocol 的包裹块）后取第一行正文，截 80 字。 */
 export function taskTitle(task: string): string {
+  // 真实链路里 title 取自原始 task（create 时还没加协议头）；这里的 replace 是兼容
+  // "直接把带协议头的文本喂进来"的调用方：把 <acp-delegate-task>…</acp-delegate-task> 整块去掉。
+  const stripped = task.replace(/^<acp-delegate-task>[\s\S]*?<\/acp-delegate-task>\s*\n?/, "");
   const line =
-    task
+    stripped
       .split(/\r?\n/)
       .map((l) => l.trim())
       .find((l) => l && !l.startsWith("Active task:")) ?? "";
@@ -251,14 +254,18 @@ export function packageExtensionEntries(pkgDir: string): string[] {
   return existsSync(fallback) ? [fallback] : [];
 }
 
-/** 给任务文本加一段简短的身份说明放最前面，告诉子代理它是谁、结果怎么交付。 */
+/**
+ * 给任务文本加协议头放最前面：<acp-delegate-task> 包裹标签 + 一句“结果怎么交付”。
+ * 身份与通用守则由角色 include 的共享片段负责（提示词分层 L2），这里只留随调用变化的信息：
+ * 同步模式结果是工具返回值；异步模式结果落盘到结果文件。
+ * 包裹标签必须保留——selftest 的 taskTitle 断言依赖协议行在首行的形态。
+ */
 export function taskWithProtocol(task: string, sync: boolean): string {
   return [
     "<acp-delegate-task>",
-    "你是一个由主会话派发的子代理，运行在全新、干净的上下文里。下面的任务是完全自包含的：路径、目标、约束都在其中。",
     sync
       ? "你的最终回复会直接作为结果返回给主会话。"
-      : "你的最终回复会落盘并由主会话读取；请把完整结论写在最后的回复正文里，不要只说\"见文件\"。",
+      : "你的最终回复会落盘到结果文件，主会话读取的就是它；完整结论写在最终回复正文里。",
     "</acp-delegate-task>",
     "",
     task,

@@ -3,13 +3,13 @@
  *   node --import tsx scripts/selftest.ts   （没装 tsx 时用 pi 的 jiti：见下方 piSelftest）
  * 覆盖：配置解析、模型拼接、角色发现、事件解析、通知去重、闸门。
  */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec, currentDepth, isSubagent, shouldInjectSystemNote, DEPTH_ENV } from "../config.ts";
-import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates } from "../agents.ts";
+import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates, resolveIncludes, installSharedFragments, extensionDir } from "../agents.ts";
 import { applyEventLine, newEventState, assistantText } from "../events.ts";
-import { Gate, taskTitle, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
+import { Gate, taskTitle, taskWithProtocol, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
@@ -67,9 +67,64 @@ eq("reviewer 工具白名单", findAgent(agents, "reviewer")?.tools, ["read", "b
 eq("worker 无白名单", findAgent(agents, "worker")?.tools, undefined);
 eq("reviewer 模板不写 model（继承父会话模型）", findAgent(builtinAgentTemplates(), "reviewer")?.model, undefined);
 eq("reviewer 模板 thinking 默认 max", findAgent(builtinAgentTemplates(), "reviewer")?.thinking, "max");
-eq("内置模板恰好 5 个", builtinAgentTemplates().map(a => a.name).sort(), ["oracle", "planner", "researcher", "reviewer", "worker"]);
+eq("内置模板恰好 5 个（_shared/ 不被当角色）", builtinAgentTemplates().map(a => a.name).sort(), ["oracle", "planner", "researcher", "reviewer", "worker"]);
 eq("大小写不敏感", findAgent(agents, "Reviewer")?.name, "reviewer");
 eq("角色提示词非空", (findAgent(agents, "reviewer")?.systemPrompt.length ?? 0) > 100, true);
+
+// 提示词分层阶段 2：include 解析 + _shared 片段安装 + taskWithProtocol 收窄（纯函数/临时目录，不碰 ~/.pi）
+{
+  // 片段正文前 20 个字符：后面断言“守则拼进去了”与“守则在角色书之前”都用它当锚点
+  const pkgAgents = join(extensionDir(), "agents");
+  const conduct = readFileSync(join(pkgAgents, "_shared", "subagent-conduct.md"), "utf-8").trim().slice(0, 20);
+
+  eq("5 个内置模板都 include subagent-conduct", builtinAgentTemplates().map(a => a.include).every(i => JSON.stringify(i) === JSON.stringify(["subagent-conduct"])), true);
+  const sps = builtinAgentTemplates().map(a => a.systemPrompt);
+  eq("守则拼进 systemPrompt（含 禁止 / acp_delegate）", sps.every(s => s.startsWith(conduct) && s.includes("禁止") && s.includes("acp_delegate")), true);
+  // 守则是通用底座拼在前面，角色书（“你是一名…”）在后、离 task 更近
+  eq("角色书在守则之后", sps.every(s => s.indexOf("你是一名") > s.indexOf(conduct)), true);
+  // 解析写的是 include 行本身；systemPrompt 是拼装结果。两者都要看住，防止只改了其中一处
+  eq("include 行解析正确", builtinAgentTemplates().every(a => Array.isArray(a.include) && a.include.length === 1), true);
+
+  // resolveIncludes 纯函数：包内命中（roleDir 指向不存在目录，回退到包内）
+  eq("resolveIncludes 包内命中", resolveIncludes(["subagent-conduct"], "/nonexistent-role-dir", pkgAgents, () => {}), readFileSync(join(pkgAgents, "_shared", "subagent-conduct.md"), "utf-8"));
+  // 找不到：返回空串 + warn 一次（片段缺失不抛错，只降级）
+  const warns: string[] = [];
+  eq("resolveIncludes 找不到 → 空串", resolveIncludes(["nope"], "/nonexistent", "/nonexistent2", (m) => warns.push(m)), "");
+  eq("resolveIncludes 找不到 → warn 一次且含名字", warns.length === 1 && warns[0].includes("nope"), true);
+  // roleDir 优先于 pkg（项目级/用户级覆盖包内默认的覆盖链路）
+  const tmpA = join(tmpdir(), "acpdlg-selftest-includes");
+  rmSync(tmpA, { recursive: true, force: true });
+  mkdirSync(join(tmpA, "_shared"), { recursive: true });
+  writeFileSync(join(tmpA, "_shared", "x.md"), "FROM_ROLE_DIR");
+  const tmpPkgX = join(pkgAgents, "_shared", "x.md");
+  writeFileSync(tmpPkgX, "FROM_PKG");
+  eq("resolveIncludes roleDir 优先于 pkg", resolveIncludes(["x"], tmpA, pkgAgents, () => {}), "FROM_ROLE_DIR");
+  rmSync(tmpPkgX);
+  rmSync(tmpA, { recursive: true, force: true });
+
+  // installSharedFragments：不碰 ~/.pi，写到 tmpdir；验“首写 / 幂等 / 内容不同才覆盖”三态
+  const dst = join(tmpdir(), "acpdlg-selftest-shared");
+  rmSync(dst, { recursive: true, force: true });
+  const pkgFile = join(pkgAgents, "_shared", "subagent-conduct.md");
+  eq("installSharedFragments 首次写入", installSharedFragments(dst), ["subagent-conduct.md"]);
+  eq("installSharedFragments 内容等于包内", readFileSync(join(dst, "subagent-conduct.md"), "utf-8"), readFileSync(pkgFile, "utf-8"));
+  eq("installSharedFragments 幂等（内容相同不写）", installSharedFragments(dst), []);
+  writeFileSync(join(dst, "subagent-conduct.md"), readFileSync(pkgFile, "utf-8").replace("主会话", "改掉一字节"));
+  eq("installSharedFragments 内容不同则覆盖", installSharedFragments(dst), ["subagent-conduct.md"]);
+  eq("installSharedFragments 覆盖后回到包内内容", readFileSync(join(dst, "subagent-conduct.md"), "utf-8"), readFileSync(pkgFile, "utf-8"));
+  rmSync(dst, { recursive: true, force: true });
+
+  // taskWithProtocol 收窄：身份/守则交给角色 include，协议头只留随调用变化的交付方式
+  const asyncT = taskWithProtocol("hello", false);
+  eq("协议头（异步）含包裹标签", asyncT.includes("<acp-delegate-task>"), true);
+  eq("协议头（异步）含落盘说明", asyncT.includes("落盘"), true);
+  eq("协议头（异步）不再重复身份句", !asyncT.includes("干净"), true);
+  eq("协议头（异步）task 原样在末尾", asyncT.split("\n").at(-1), "hello");
+  const syncT = taskWithProtocol("hello", true);
+  eq("协议头（同步）含直接返回说明", syncT.includes("直接作为结果"), true);
+  eq("协议头（同步）不含落盘说明", !syncT.includes("落盘"), true);
+  eq("taskTitle 仍跳过协议行（taskWithProtocol 后）", taskTitle(taskWithProtocol("Active task: x\n正文", false)), "正文");
+}
 
 // events
 const st = newEventState();
