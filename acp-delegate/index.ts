@@ -370,8 +370,12 @@ export default function (pi: ExtensionAPI) {
       formatAgentList(discoverAgents(process.cwd())),
     promptSnippet:
       "Use acp_delegate for delegation. Dispatch prompts must be fully self-contained (paths, goals, constraints) — the sub-agent cannot see this conversation.",
+    // 五个角色都要点名。工具描述里的角色清单只给 name/description，模型选型主要看这段 guidelines；
+    // 早期只点名 researcher/reviewer/worker，planner/oracle 就成了「存在但想不起来用」——
+    // description 里写得再准也压不过 guidelines 的先验。所以这里按用途逐个点名，不靠模型自己猜。
     promptGuidelines: [
       "Prefer acp_delegate with role researcher for read-only codebase exploration, reviewer for quality checks, worker for scoped implementation.",
+      "Use planner to turn a large or risky change into an ordered plan (steps, verification commands, rollback points) before any code is written; use oracle for design/troubleshooting questions and trade-off advice where nothing should be edited.",
       "Independent tasks may be dispatched in parallel in the same message.",
     ],
     parameters: Type.Object({

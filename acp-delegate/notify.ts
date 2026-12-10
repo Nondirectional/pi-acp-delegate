@@ -24,12 +24,24 @@ import type { DelegateRun, Runner } from "./runner.ts";
 
 export const NOTIFY_CUSTOM_TYPE = "acp-delegate-notify";
 
-/** 注入到系统提示里的一段固定说明，让模型知道通知长什么样、该怎么对待。只注入主会话（见 index.ts 的 before_agent_start）。 */
+/**
+ * 注入到系统提示里的一段固定说明：主会话侧的派发纪律 + 通知怎么读。只注入主会话（见 index.ts 的 before_agent_start）。
+ *
+ * 派发纪律写在这份扩展里，不外包给用户的 AGENTS.md：本扩展的行为不该取决于宿主机器上那份文件
+ * 写了什么、也没那份文件（新机器、CI、别人的项目）还管不管用。之前这里是一句“纪律见 AGENTS.md 的某节”，
+ * 用户把那节删了之后就变成了指向虚空的死引用，主会话什么纪律也没拿到——外推的代价就是如此。
+ * 分工仍然是清的：主会话规矩在这段（仅深度 0 注入），子代理规矩在 agents/_shared/subagent-conduct.md
+ * 与角色书（两者都经系统提示 / --append-system-prompt 进子进程），两边不重叠。
+ */
 export const DELEGATE_SYSTEM_NOTE = `
-ACP_DELEGATE NOTIFICATIONS（子代理派发；仅主会话适用）
+ACP_DELEGATE 派发与通知（子代理派发；仅主会话适用）
 本会话可以用 acp_delegate 把任务交给后台子代理。没有"查状态"工具——取结果只能用 acp_delegate_wait({ runId })，
 它会阻塞到 run 结束或超时。不要轮询。
-角色选型、task 必须自包含、禁止嵌套派发等派发纪律见 AGENTS.md 的「子代理派发」节；每次派发都要在 task 里写明不得再派子代理。
+派发纪律：
+- task 必须完整自包含：子代理跑在干净上下文里，看不到本会话，路径 / 目标 / 约束都要在 task 里写全。
+- 每次派发都在 task 里写明「禁止再派发子代理，全部工作由它自己完成」。扩展有深度上限兜底，但提示词是第一道防线。
+- 无依赖的任务在同一条消息里并行派发；大任务用 timeoutMinutes 给足时限（读 10+ 文件的评审 20 分钟很正常）。
+- 子代理自己的规矩在它那份角色书里，不必在 task 里转述。
 后台 run 结束后会自动注入一条完成通知，它们：
 - 以 "[acp_delegate completed] **<角色>** (runId <id>, exit <code>)" 这样的头开始；失败的是 "[acp_delegate FAILED ⚠️]"。
   都是系统通知，不是用户消息。

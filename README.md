@@ -116,12 +116,14 @@ RPC 宿主（IDE、daemon、自己的客户端）通常是"一个任务拉一个
 
 一个没能覆盖的场景：宿主在 run 期间被取消/超时（任务级 deadline、用户取消、daemon 重连）仍会 SIGTERM pi，进而杀掉子代理——这超出扩展的控制范围，只能靠 `resumeFrom` 续跑。
 
-### 派发纪律（建议写进 AGENTS.md；仅主会话适用）
+### 派发纪律（扩展自带，注入主会话系统提示）
 
-这一节的动作主体是**主会话（指挥官）**。子代理由主会话在 task 里显式交代规矩，自己不再派发；面向子代理的规矩（禁止再派发 / 只做范围内 / 汇报格式）写在共享守则 `agents/_shared/subagent-conduct.md`，经角色 `include` 进入系统提示，AGENTS.md 里不必再留一份。
+这一节的动作主体是**主会话（指挥官）**。规矩由扩展自己的 `DELEGATE_SYSTEM_NOTE`（`notify.ts`，经 `before_agent_start` 注入 section，只在深度 0 生效）直接给到模型，**不外包给宿主机器上的 `AGENTS.md`**：换个机器 / 新项目 / CI 里那份文件可能根本不存在，扩展的行为不该取决于它。真踩过这个坑——纪律写在 AGENTS.md 的「子代理派发」节、扩展里只留一句“见该节”，那节被删之后就成了指向虚空的死引用，主会话一条纪律也没拿到（selftest 现在有一组断言看住：`DELEGATE_SYSTEM_NOTE` 不得出现 `AGENTS.md`，且“自包含 / 禁止再派发 / 并行派发”三条必须在）。`AGENTS.md` 里不必留副本。
+
+面向子代理的规矩（禁止再派发 / 只做范围内 / 汇报格式）是另一份：共享守则 `agents/_shared/subagent-conduct.md`，经角色 `include` 进入子代理系统提示。两边不重叠。
 
 - 任务必须**完整自包含**：子代理看不到主会话上下文，路径 / 目标 / 约束都要写全。
-- 每次派发都在 task 首行附近写明：`禁止嵌套派发：不要调用 acp_delegate / trellis_subagent 再派子代理，全部工作由你自己完成。` 扩展有深度上限兜底，但提示词是第一道防线。
+- 每次派发都在 task 里写明：`禁止嵌套派发：不要调用 acp_delegate / trellis_subagent 再派子代理，全部工作由你自己完成。` 扩展有深度上限兜底，但提示词是第一道防线（守则是第二道：它拦的是子代理自己）。
 - 独立任务在同一条消息里并行派发；`wait` 是唯一取结果途径，没有"查状态"工具，不要轮询。
 - 大任务给足时限：读 10+ 文件的评审 20 分钟很正常，默认 30 分钟够；超了用 `timeoutMinutes` 放宽。
 
@@ -257,7 +259,7 @@ acp-delegate/
 | 层 | 位置 | 受众 |
 |---|---|---|
 | L0 通用规矩 | `~/.pi/agent/AGENTS.md` | 主 + 子 |
-| L1 派发纪律 | `~/.pi/agent/AGENTS.md`（标注“仅主会话”） | 仅主会话 |
+| L1 派发纪律 | 扩展的 `DELEGATE_SYSTEM_NOTE`（`notify.ts`，仅深度 0 注入） | 仅主会话 |
 | L2 子代理守则 | 角色文件 `include` 的共享片段 | 仅子代理 |
 | L3 角色书 | `agents/<role>.md` | 该角色 |
 
@@ -268,6 +270,7 @@ acp-delegate/
 - [x] 阶段 2：角色文件支持 `include: [name, …]`（`agents.resolveIncludes`），新增 `agents/_shared/subagent-conduct.md`（禁止再派发 / 只做范围内 / 汇报格式等通用守则），5 个内置角色都 include 它并删掉了重复句子；`installSharedFragments` 把包内 `_shared/` 同步到用户级目录（始终以包内为准，内容不同才写）；`taskWithProtocol` 收窄为只剩随调用变化的交付方式一句
 - [x] 阶段 3：AGENTS.md 删除「禁止嵌套派发」整节与「扩展速查」小节（前者已被 L2 守则覆盖，后者是本仓库的开发备忘，移到本文 [扩展速查](#扩展速查)节）；面向子代理的规矩从此只在 `_shared/subagent-conduct.md` 一处；worker.md 删掉重申守则的那条。selftest 的「角色书不重复守则」检查分两层：包内模板一层，**本机已安装的角色文件**一层（`installBuiltinAgents` 存在不覆盖，包内改了本机不会跟，前者全绿不代表子代理拿到的提示词合规；后者失败时直接给出文件路径与命中的措辞）
 - [ ] 阶段 4（可选）：只读角色默认 `--no-skills`，角色 frontmatter `skills:` 转成显式 `--skill`
+- [x] 阶段 5：L1 从 AGENTS.md 收回扩展——用户把「子代理派发」整节从 `~/.pi/agent/AGENTS.md` 删了，扩展里那句“纪律见 AGENTS.md”随之变成死引用；纪律内联进 `DELEGATE_SYSTEM_NOTE`（连带 `promptGuidelines` 补齐 planner / oracle 的选型提示）；selftest 新增断言组：note 不引用 `AGENTS.md`、三条硬规矩在文内、5 个内置角色都被 `promptGuidelines` 点名
 
 约束：pi 的 `--no-context-files` 是全局开关，无法只关用户级 AGENTS.md 而保留项目级，所以只能"瘦身 + 角色文件 include"两招并用。
 

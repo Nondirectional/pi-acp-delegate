@@ -12,7 +12,7 @@ import { applyEventLine, newEventState, assistantText } from "../events.ts";
 import { Gate, taskTitle, taskWithProtocol, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
 import { applyChange, buildTable, buildTargets, describeThinkingSummary, findTarget, formatResult, parseModelSpec, parseThinkingSpec, resetTarget, setFrontmatterField, THINKING_TARGET_ID } from "../submodel.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
+import { formatRunSection, alreadyDelivered, Notifier, DELEGATE_SYSTEM_NOTE } from "../notify.ts";
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
 import type { Policy } from "../config.ts";
 import type { AgentConfig } from "../agents.ts";
@@ -60,6 +60,26 @@ eq("isSubagent 子代理 true", isSubagent({ [DEPTH_ENV]: "1" }), true);
 eq("系统提示说明：主会话注入", shouldInjectSystemNote({}), true);
 eq("系统提示说明：子代理不注入", shouldInjectSystemNote({ [DEPTH_ENV]: "1" }), false);
 eq("系统提示说明：非法深度值不误判为子代理", shouldInjectSystemNote({ [DEPTH_ENV]: "x" }), true);
+
+// 主会话侧的派发纪律必须自带。曾经这里是一句「纪律见 AGENTS.md 的某节」，用户把那节删了就只剩个
+// 指向虚空的引用，主会话什么纪律也没拿到——所以既断言“不引用”，也断言“该有的几条真在”。
+{
+  eq("系统提示说明不引用 AGENTS.md（纪律不外推给宿主配置）", /AGENTS\.md/.test(DELEGATE_SYSTEM_NOTE), false);
+  const noteRules: Array<[string, RegExp]> = [
+    ["task 自包含", /自包含/],
+    ["禁止再派发", /禁止再派发/],
+    ["并行派发", /并行派发/],
+  ];
+  for (const [label, re] of noteRules) eq(`系统提示说明含「${label}」`, re.test(DELEGATE_SYSTEM_NOTE), true);
+
+  // 每个内置角色都要在 promptGuidelines 里点名。光出现在工具描述的角色清单里不够：
+  // 清单只给 name/description，早期只点名 3 个时 planner/oracle 就成了“存在但想不起来用”。
+  const idxSrc = readFileSync(join(extensionDir(), "index.ts"), "utf-8");
+  const gStart = idxSrc.indexOf("promptGuidelines:");
+  const guidelines = idxSrc.slice(gStart, idxSrc.indexOf("],", gStart));
+  eq("promptGuidelines 段提取成功", guidelines.length > 100, true);
+  for (const a of builtinAgentTemplates()) eq(`promptGuidelines 点名 ${a.name}`, guidelines.includes(a.name), true);
+}
 
 // agents
 installBuiltinAgents();
