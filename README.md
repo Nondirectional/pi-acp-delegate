@@ -118,14 +118,73 @@ RPC 宿主（IDE、daemon、自己的客户端）通常是"一个任务拉一个
 
 ### 派发纪律（建议写进 AGENTS.md；仅主会话适用）
 
-这一节的动作主体是**主会话（指挥官）**。子代理由主会话在 task 里显式交代规矩，自己不再派发；AGENTS.md 里只需保留一份，不必拆到各角色文件。
+这一节的动作主体是**主会话（指挥官）**。子代理由主会话在 task 里显式交代规矩，自己不再派发；面向子代理的规矩（禁止再派发 / 只做范围内 / 汇报格式）写在共享守则 `agents/_shared/subagent-conduct.md`，经角色 `include` 进入系统提示，AGENTS.md 里不必再留一份。
 
 - 任务必须**完整自包含**：子代理看不到主会话上下文，路径 / 目标 / 约束都要写全。
 - 每次派发都在 task 首行附近写明：`禁止嵌套派发：不要调用 acp_delegate / trellis_subagent 再派子代理，全部工作由你自己完成。` 扩展有深度上限兜底，但提示词是第一道防线。
 - 独立任务在同一条消息里并行派发；`wait` 是唯一取结果途径，没有"查状态"工具，不要轮询。
 - 大任务给足时限：读 10+ 文件的评审 20 分钟很正常，默认 30 分钟够；超了用 `timeoutMinutes` 放宽。
 
-提示词分层的现状与后续计划见 [提示词分层](#提示词分层)。
+提示词分层的现状与后续计划见 [提示词分层](#提示词分层)；源码仓库位置、结果文件、环境变量、自检命令见 [扩展速查](#扩展速查)。
+
+## 扩展速查
+
+面向维护本扩展的开发者：源码与安装副本的位置、结果文件、全部旋钮、自检与端到端测试命令。
+
+### 源码与安装副本
+
+| 位置 | 路径 | 说明 |
+|---|---|---|
+| 源码仓库 | `~/Projects/pi-acp-delegate` | 开发在这里改 |
+| 安装副本 | `~/.pi/agent/git/github.com/Nondirectional/pi-acp-delegate/` | 以 git 包形式加载；`pi update --extensions` 后更新 |
+| 内置角色模板 | `<包>/acp-delegate/agents/<role>.md` | 随包发布 |
+| 共享守则片段 | `<包>/acp-delegate/agents/_shared/*.md` | 随包发布，启动时同步到用户级目录 |
+| 用户级角色 | `~/.pi/agent/agents/<role>.md` | 已存在**不覆盖**，是用户的定制 |
+| 用户级片段 | `~/.pi/agent/agents/_shared/*.md` | **始终以包内为准**，内容不同才写 |
+
+### 结果文件
+
+结果三件套在 `os.tmpdir()/acp-delegate/`（Linux 即 `/tmp/acp-delegate/`，macOS 为 `$TMPDIR/acp-delegate/`；注意 Linux 上 `TMPDIR` 环境变量通常为**空**，别照字面拼路径）：
+
+| 文件 | 内容 |
+|---|---|---|
+| `<runId>.out` | 子代理最终回复文本，主会话 `read` 的就是它 |
+| `<runId>.activity` | 一行一个事件的活动日志（工具调用、thinking 段落摘要、错误），排障用 |
+| `<runId>.session.jsonl` | pi 自己写的子代理会话文件，`resumeFrom` 依赖它 |
+
+每次派发的工具返回里都会直接给出 `结果文件:` 的绝对路径，正常用不着自己拼。
+
+### 环境变量
+
+全局旋钮只走环境变量：`PI_ACP_DELEGATE_{MAX_DEPTH,SYNC_TIMEOUT_MINUTES,IDLE_TIMEOUT_MINUTES,ASYNC_TIMEOUT_MINUTES,MAX_CONCURRENT,NOTIFY_IF_READ,FLEET_SHORTCUT,NOTIFY_COALESCE_MS}`，`0` = 关闭时限。逐项含义与默认值见上文「用法 → 运行约束（环境变量）」。
+
+### 自检与测试
+
+- 不调模型：`bash scripts/selftest.sh`，期望最后一行"全部通过"。脚本把源码镜像到 `/tmp` 后用 pi 自带的 jiti 加载（与 pi 加载扩展同一条路径；裸 node 看不到 `@earendil-works/pi-ai` 的 `Type` 导出）。若失败项形如 `本机角色文件不重复守则：<路径> 无「…」`，不是代码坏了，是本机 `~/.pi/agent/agents/` 里的角色文件落后于包内模板，按 [改了角色模板之后](#改了角色模板之后) 同步
+- RPC 端到端（需要能连到模型）：`node scripts/rpc-{async-test,scenarios,settle-test,resume-test,widget-test}.mjs`
+- 真 TUI：`bash scripts/tui-widget-smoke.sh`
+- 以上命令都在 `acp-delegate/` 目录下执行
+
+### 改了角色模板之后
+
+`installBuiltinAgents` 对已存在的角色文件**不覆盖**（用户定制优先），所以改内置模板后它**不会**自动同步到本机 `~/.pi/agent/agents/`，需要手动同步；共享片段 `_shared/` 则由 `installSharedFragments` 每次启动自动同步，不用管。selftest 里「本机角色文件不重复守则」那组断言就是这条漂移的报警器。
+
+同步前先 diff 一眼，本机角色文件可能带着你手工加的 `model:` / `thinking:`，直接覆盖会丢：
+
+```bash
+cd ~/Projects/pi-acp-delegate/acp-delegate
+for r in oracle planner researcher reviewer worker; do diff agents/$r.md ~/.pi/agent/agents/$r.md; done
+# 确认差异只是自己要丢弃的，再逐个复制；只想对齐正文、保留 frontmatter 定制的，手工合并
+```
+
+### 子进程加载哪份扩展
+
+子代理进程用 `-e` 显式加载**父进程实际加载的那份**本包（按 `package.json` 的 `pi.extensions` 清单传入口文件），整棵派发树跑同一份代码。否则子进程走 pi 默认包发现，仓库工作区改了、git 安装副本没改时，会出现"主会话新代码、子代理旧代码"的错位（阶段 1 就是这样被端到端测试抓出来的）。
+
+两个细节：
+
+- `-e` 必须传入口文件而不是目录。pi 按 resolvedPath 给扩展去重，`-e <目录>` 与包管理器解析出的 `<目录>/index.ts` 是两个 key，同一份扩展会被加载两遍，同名工具让第二份整体加载失败。
+- 父进程自己是靠 `-e` 本包起的（开发态 `pi -e /path/to/acp-delegate`），说明机器上默认发现里还有一份安装副本，子进程必须 `-ne -e <仓库入口…>`，否则两份不同路径的同一扩展必撞。代价是开发态子进程没有 MCP 等其它扩展——与父用 `-ne` 起时一致。正常安装不受影响。
 
 ## 同名工具冲突（装前必读）
 
@@ -174,15 +233,24 @@ acp-delegate/
 
 ## 提示词分层
 
-子代理是独立的 pi 进程，会加载与主会话相同的用户级 `AGENTS.md`、skills 和扩展，再加角色文件（`--append-system-prompt`）。实测一个只读角色的系统提示各 section 占比（pi 1.8，2026-12-08）：
+子代理是独立的 pi 进程，会加载与主会话相同的用户级 `AGENTS.md`、项目级 `AGENTS.md`、skills 和扩展，再加角色文件（`--append-system-prompt`）。
 
-| section | 占比 | 来源 | 子代理是否需要 |
-|---|---|---|---|
-| skills | 43.8% | `~/.pi/agent/skills/*` | 只读角色用不到 |
-| project_context | 21.8% | 用户级 `AGENTS.md` 全文 | 约 2/3 是主会话专用的派发规则 |
-| docs | 14.0% | pi 内置 | 否 |
-| acp-delegate-notifications | 6.1% | 本扩展 `before_agent_start` | 否，且与“禁止嵌套派发”相悖 |
-| addendum | 5.7% | 角色文件 | 是 |
+**实测（pi 1.8，2026-12-10，biohub-platform 项目下派出的只读角色，系统提示合计 24222 字符）**：
+
+| section | 字符 | 占比 | 来源 | 子代理是否需要 |
+|---|---|---|---|---|
+| skills | 12522 | 51.7% | `~/.pi/agent/skills/*` | 只读角色用不到 |
+| project_context | 7654 | 31.6% | **用户级** `AGENTS.md`（2451）+ **项目级** `AGENTS.md`（4934）拼在一起 | 项目级要看项目；用户级里约 4 成是主会话专用或已下沉 |
+| docs | 1311 | 5.4% | pi 内置 | 否 |
+| rules | 655 | 2.7% | pi 内置（按所选工具生成） | 是 |
+| tools | 617 | 2.5% | 所选工具的描述 | 是 |
+| addendum | 865 | 3.6% | 角色 include 的守则 + 角色书 | 是 |
+| mcp_servers | 425 | 1.8% | pi 按 MCP 配置生成 | 视角色而定 |
+| preamble / cwd | 173 | 0.7% | pi 内置 | 是 |
+
+（阶段 0 时的旧表写的是 skills 43.8% / project_context 21.8% / docs 14.0%，那是另一次量测的 cwd 与口径；上表为阶段 3 完成后重测，并已逐项与真实子代理会话对账。）
+
+**能瘦的只有两块**：skills（约一半，见阶段 4）和 project_context 里的**用户级那一段**。项目级 `AGENTS.md` 是各项目自己的内容，不归本扩展管；pi 的 `--no-context-files` 又是全局开关（关了连项目级一起没），所以分层只能"用户级瘦身 + 角色文件 include"两招并用。
 
 目标形态是四层各归其位：
 
@@ -198,19 +266,32 @@ acp-delegate/
 - [x] 阶段 0：修正 AGENTS.md 过期事实；标注受众；README 同步措辞
 - [x] 阶段 1：子代理深度 >0 时不再注入 `acp-delegate-notifications` section（`config.shouldInjectSystemNote`，`before_agent_start` 据此跳过）；子进程显式加载父进程那份扩展（见下）；`rpc-async-test.mjs` 新增断言 ⑤
 - [x] 阶段 2：角色文件支持 `include: [name, …]`（`agents.resolveIncludes`），新增 `agents/_shared/subagent-conduct.md`（禁止再派发 / 只做范围内 / 汇报格式等通用守则），5 个内置角色都 include 它并删掉了重复句子；`installSharedFragments` 把包内 `_shared/` 同步到用户级目录（始终以包内为准，内容不同才写）；`taskWithProtocol` 收窄为只剩随调用变化的交付方式一句
-- [ ] 阶段 3：AGENTS.md 移除面向子代理的重复条目，“扩展速查”移到本 README
+- [x] 阶段 3：AGENTS.md 删除「禁止嵌套派发」整节与「扩展速查」小节（前者已被 L2 守则覆盖，后者是本仓库的开发备忘，移到本文 [扩展速查](#扩展速查)节）；面向子代理的规矩从此只在 `_shared/subagent-conduct.md` 一处；worker.md 删掉重申守则的那条。selftest 的「角色书不重复守则」检查分两层：包内模板一层，**本机已安装的角色文件**一层（`installBuiltinAgents` 存在不覆盖，包内改了本机不会跟，前者全绿不代表子代理拿到的提示词合规；后者失败时直接给出文件路径与命中的措辞）
 - [ ] 阶段 4（可选）：只读角色默认 `--no-skills`，角色 frontmatter `skills:` 转成显式 `--skill`
 
 约束：pi 的 `--no-context-files` 是全局开关，无法只关用户级 AGENTS.md 而保留项目级，所以只能"瘦身 + 角色文件 include"两招并用。
 
-### 子进程加载哪份扩展
+### 阶段 3 实测效果
 
-子代理进程用 `-e` 显式加载**父进程实际加载的那份**本包（按 `package.json` 的 `pi.extensions` 清单传入口文件），整棵派发树跑同一份代码。否则子进程走 pi 默认包发现，仓库工作区改了、git 安装副本没改时，会出现"主会话新代码、子代理旧代码"的错位（阶段 1 就是这样被端到端测试抓出来的）。
+用户级 `AGENTS.md`：**2451 → 1494 字符（−39%）**。以两条真实子代理会话为锚点（只把用户级那一段替换掉、其余 section 取真实值）：
 
-两个细节：
+| 锚点 | 系统提示合计 | 用户级段占系统提示 |
+|---|---|---|
+| 只读角色 @ biohub-platform | 24222 → 23265（−4.0%） | 10.1% → 6.4% |
+| worker @ work-dispatcher | 25308 → 24351（−3.8%） | 9.7% → 6.1% |
 
-- `-e` 必须传入口文件而不是目录。pi 按 resolvedPath 给扩展去重，`-e <目录>` 与包管理器解析出的 `<目录>/index.ts` 是两个 key，同一份扩展会被加载两遍，同名工具让第二份整体加载失败。
-- 父进程自己是靠 `-e` 本包起的（开发态 `pi -e /path/to/acp-delegate`），说明机器上默认发现里还有一份安装副本，子进程必须 `-ne -e <仓库入口…>`，否则两份不同路径的同一扩展必撞。代价是开发态子进程没有 MCP 等其它扩展——与父用 `-ne` 起时一致。正常安装不受影响。
+收益是真实的但不大：用户级 AGENTS.md 本来就只占系统提示约一成，大头是 skills（约一半）和项目级上下文。
+
+**两个容易踩的坑**：
+
+1. **改了 `AGENTS.md` / 角色文件后，已经在跑的 pi 主会话不会重新读。** 主会话把它们缓存在内存里，之后派出的子代理继承的仍是旧内容（实测：磁盘已改 6 分钟后新派发的子代理，system 消息里仍是瘦身前的全文）。要看效果必须重启派发它的那个主会话。
+2. **量占比时别把 `project_context` 整段当成用户级 AGENTS.md。** 它是 `loadProjectContextFiles` 把用户级和项目级拼在一起的一个 section，按 `<project_instructions path="…">` 标签切开才能分别量；不同 cwd 下派出的子代理，这一段的长度差别很大，不能互相充当对照。
+
+### 怎么复核这些数字
+
+不调模型：取任意一个 run 的 `.session.jsonl`，找 `role=system` 的那条消息，`message.sections` 是一个 `{section名: 文本}` 的对象，各项 `length` 之和就是系统提示总字符数；`project_context` 里按标签切出用户级块单独量。`/tmp/acp-delegate/` 下保留着历史 run 的会话，可以拿来对不同时期的 AGENTS.md 做对比（按 session 文件的 mtime 分桶即可）。
+
+子进程加载哪份扩展（`-e` 入口清单 / 开发态 `-ne`）见上文 [扩展速查](#扩展速查)，不在此重复。
 
 ## License
 

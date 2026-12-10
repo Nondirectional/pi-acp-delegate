@@ -15,6 +15,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
 import type { Policy } from "../config.ts";
+import type { AgentConfig } from "../agents.ts";
 import type { Runner, DelegateRun } from "../runner.ts";
 
 /** 去掉 ANSI（truncateToWidth 截断时会在省略号前插 reset）。 */
@@ -85,6 +86,42 @@ eq("角色提示词非空", (findAgent(agents, "reviewer")?.systemPrompt.length 
   eq("角色书在守则之后", sps.every(s => s.indexOf("你是一名") > s.indexOf(conduct)), true);
   // 解析写的是 include 行本身；systemPrompt 是拼装结果。两者都要看住，防止只改了其中一处
   eq("include 行解析正确", builtinAgentTemplates().every(a => Array.isArray(a.include) && a.include.length === 1), true);
+
+  // 提示词分层阶段 3：面向子代理的规矩只在守则一处（AGENTS.md 里的重复节已删，这里守角色书这份）
+  // 守则已覆盖的四条硬规矩，角色书正文不得再用自己的话重说一遍。
+  //
+  // 角色书正文 = systemPrompt 去掉守则前缀。注意用守则**全文**的长度来切：上面的 conduct 只是前 20 字的锚点，
+  // 拿它切会剩下大半守则（第一版就这么错过，20 条断言整齐划一全红）。两层各带一条前置断言，
+  // 切错了会先在前置上红，不会悄悄去匹配半截守则。
+  const conductFull = readFileSync(join(pkgAgents, "_shared", "subagent-conduct.md"), "utf-8");
+  const roleBook = (s: string) => s.slice(conductFull.length);
+  // 只匹配“又下了一遍指令”的措辞，不匹配话题词：worker 的汇报栏目就叫「范围外发现」，
+  // 那是守则「记在汇报里」的落地形式，不是重复。防的是再写一句“只做范围内 / 不要顺手改”。
+  const dupRules: Array<[string, RegExp]> = [
+    ["禁止再派发", /不要调用 acp_delegate|trellis_subagent/],
+    ["只做范围内", /只做[^。\n]{0,12}范围内|不要顺手改/],
+    ["先读再改", /动手前先读|读明白/],
+    ["不做 git 写操作", /不做 git|不要 commit/],
+  ];
+  // 同一套规矩查两处，因为它们会漂移：
+  //   第一层 包内模板 —— 随包发布的默认值
+  //   第二层 本机实际生效的角色文件 —— installBuiltinAgents 对已存在的文件不覆盖（用户定制优先），
+  //           包内模板改了本机那份不会跟着变；第一层全绿不代表子代理拿到的提示词合规
+  const checkNoDup = (prefix: string, list: AgentConfig[], where: (a: AgentConfig) => string) => {
+    // 前置：守则前缀逐字一致，否则 slice 会切错位
+    eq(`${prefix}守则前缀与包内逐字一致（否则无法剥离）`, list.every(a => a.systemPrompt.startsWith(conductFull)), true);
+    eq(`${prefix}剥离守则后以「你是一名」开头`, list.every(a => roleBook(a.systemPrompt).trimStart().startsWith("你是一名")), true);
+    for (const a of list) {
+      const book = roleBook(a.systemPrompt);
+      for (const [label, re] of dupRules) {
+        const hit = book.match(re);
+        // 失败时把命中的措辞原样带出来，一眼看出该删哪句
+        eq(`${prefix} ${where(a)} 无「${label}」`, hit ? `重复守则「${label}」：「${hit[0]}」` : null, null);
+      }
+    }
+  };
+  checkNoDup("角色书", builtinAgentTemplates(), a => a.name);
+  checkNoDup("本机角色文件", discoverAgents(process.cwd()), a => a.filePath);
 
   // resolveIncludes 纯函数：包内命中（roleDir 指向不存在目录，回退到包内）
   eq("resolveIncludes 包内命中", resolveIncludes(["subagent-conduct"], "/nonexistent-role-dir", pkgAgents, () => {}), readFileSync(join(pkgAgents, "_shared", "subagent-conduct.md"), "utf-8"));
