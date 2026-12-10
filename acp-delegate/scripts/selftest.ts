@@ -1,7 +1,7 @@
 /**
  * selftest.ts — 不调模型的自检
- *   node --import tsx scripts/selftest.ts   （没装 tsx 时用 pi 的 jiti：见下方 piSelftest）
- * 覆盖：配置解析、模型拼接、角色发现、事件解析、通知去重、闸门。
+ *   用法：bash scripts/selftest.sh（把源码镜像到 /tmp 后用 pi 自带的 jiti 加载，与 pi 加载扩展同一条路径）
+ * 覆盖：配置解析、模型拼接、角色发现、事件解析、通知去重、闸门、/submodel 的解析与 frontmatter 改写。
  */
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, r
 import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates, resolveIncludes, installSharedFragments, extensionDir } from "../agents.ts";
 import { applyEventLine, newEventState, assistantText } from "../events.ts";
 import { Gate, taskTitle, taskWithProtocol, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
+import { applyChange, buildTable, buildTargets, describeThinkingSummary, findTarget, formatResult, parseModelSpec, parseThinkingSpec, resetTarget, setFrontmatterField, THINKING_TARGET_ID } from "../submodel.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatRunSection, alreadyDelivered, Notifier } from "../notify.ts";
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
@@ -287,17 +288,17 @@ eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, 
   const REPO = process.env.ACP_DELEGATE_PKG_ROOT;
   if (REPO && existsSync(join(REPO, "package.json"))) {
     const entries = packageExtensionEntries(REPO);
-    eq("包清单 pi.extensions → 两个入口的绝对路径", entries.sort(), [join(REPO, "acp-delegate/index.ts"), join(REPO, "subagent-models/index.ts")].sort());
+    eq("包清单 pi.extensions → 单入口的绝对路径（subagent-models 已并入）", entries.sort(), [join(REPO, "acp-delegate/index.ts")]);
     eq("-e 传的是入口文件而不是目录（目录会与默认发现重复加载、撞同名工具）", entries.every((f) => f.endsWith(".ts")), true);
     // 正常安装（父不是靠 -e 本包起的）：只加 -e，不关默认发现，MCP/skills/其它扩展照常
     const args = extensionArgsForChild(REPO, ["pi", "--mode", "rpc"]);
-    eq("正常安装：-e 参数成对", args.filter((x) => x === "-e").length, 2);
+    eq("正常安装：-e 参数成对", args.filter((x) => x === "-e").length, 1);
     eq("正常安装：不带 -ne", args.includes("-ne") || args.includes("--no-extensions"), false);
     // 开发态（父用 -e 本包入口起的，机器上还有一份安装副本）：必须 -ne，否则两份不同路径撞同名工具
     const E = join(REPO, "acp-delegate/index.ts");
     const dev = extensionArgsForChild(REPO, ["node", "cli.js", "-ne", "-e", E, "--mode", "rpc"]);
     eq("开发态：-ne 在最前", dev.slice(0, 1), ["-ne"]);
-    eq("开发态：仍传全部入口", dev.slice(1), ["-e", E, "-e", join(REPO, "subagent-models/index.ts")]);
+    eq("开发态：传本包入口", dev.slice(1), ["-e", E]);
     eq("开发态判定：-e 给目录也算", extensionLoadedViaArgv(REPO, ["pi", "-e", join(REPO, "acp-delegate")]), true);
     eq("开发态判定：--extension 长选项也算", extensionLoadedViaArgv(REPO, ["pi", "--extension", E]), true);
     eq("开发态判定：-e 指向别的包不算", extensionLoadedViaArgv(REPO, ["pi", "-e", "/other/pkg/index.ts"]), false);
@@ -415,6 +416,111 @@ eq("orderRuns 运行中在前", orderRuns([{ status: "completed", startedAt: 1, 
   const n3 = new Notifier(fakePi, { runs: new Map([["del_v", r3]]), undelivered: () => [] } as unknown as Runner, resolvePolicy({}));
   eq("命令含 runId 但不含 .out 路径 → 不标", n3.markReadByCommand('grep foo /tmp/acp-delegate/del_v.activity'), false);
   eq("cat .out → 标", n3.markReadByCommand("cat /x/del_v.out"), true);
+}
+
+// /submodel（submodel.ts，原独立扩展 subagent-models 并入本入口）：全部在 tmpdir 里做，不碰 ~/.pi
+{
+  const dir = join(tmpdir(), "acpdlg-selftest-submodel");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const roles = ["oracle", "planner", "researcher", "reviewer", "worker"];
+  for (const r of roles) writeFileSync(join(dir, `${r}.md`), `---\nname: ${r}\ndescription: 测试角色 ${r}\n# 用户手写的注释，改 model 时必须保留\n---\n你是一名测试。\n`);
+  // discoverAgents 读的是用户级/项目级目录；这里只需验证 applyChange 写回的内容能被同一套解析口径读回，
+  // 所以用假 agents（filePath 指向 tmp）驱动写入，再自己读文件核对
+  const fake = roles.map((r) => ({ name: r, description: `测试角色 ${r}`, systemPrompt: "你是一名测试。", source: "user" as const, filePath: join(dir, `${r}.md`) }));
+  const reg = { find: () => undefined, getAvailable: () => [{ provider: "p", id: "m1", name: "模型一" }, { provider: "p", id: "m2" }, { provider: "p", id: "embed", type: "embedding" }], getAll: () => [] };
+  const ctx = { cwd: dir, model: { provider: "pp", id: "main" }, modelRegistry: reg, hasUI: false };
+
+  // 解析：provider/id[:thinking] + 可选 thinking 参数
+  eq("parseModelSpec 后缀", parseModelSpec("a/b:high", undefined), { model: "a/b", thinking: "high" });
+  eq("parseModelSpec 参数", parseModelSpec("a/b", "low"), { model: "a/b", thinking: "low" });
+  eq("parseModelSpec 参数优先于后缀", parseModelSpec("a/b:high", "low"), { model: "a/b", thinking: "low" });
+  eq("parseModelSpec 无 thinking", parseModelSpec("a/b", undefined), { model: "a/b" });
+  eq("parseModelSpec 拒绝非 provider/id", "error" in parseModelSpec("bad", undefined), true);
+  eq("parseModelSpec 拒绝非法 thinking", "error" in parseModelSpec("a/b", "nope"), true);
+  eq("parseThinkingSpec", parseThinkingSpec("xhigh"), { thinking: "xhigh" });
+  eq("parseThinkingSpec 拒绝非法", "error" in parseThinkingSpec("nope"), true);
+  eq("parseThinkingSpec 拒绝空", "error" in parseThinkingSpec(undefined), true);
+
+  // 目标：每个角色一个 bc:<role>，外加 bc:thinking；大小写不敏感，不带前缀的角色名也认
+  const targets = buildTargets(fake);
+  eq("targets = 5 个角色 + bc:thinking", targets.map((t) => t.id), [...roles.map((r) => `bc:${r}`), THINKING_TARGET_ID]);
+  eq("findTarget 大小写不敏感", findTarget(targets, "Reviewer")?.id, "bc:reviewer");
+  eq("findTarget 不带前缀也认", findTarget(targets, "worker")?.id, "bc:worker");
+  eq("findTarget 批量 thinking", findTarget(targets, "BC:THINKING")?.kind, "thinking");
+  eq("findTarget 未知", findTarget(targets, "trellis:research"), undefined); // Trellis 目标已随合并砍掉
+  // 完整 id 优先于裸角色名：自定义一个叫 thinking 的角色时，裸写 thinking 命中批量目标，带前缀的不受影响
+  {
+    const t2 = buildTargets([{ ...fake[0], name: "thinking" }, fake[1]]);
+    eq("findTarget 完整 id 优先（裸写 thinking 命中批量目标，不是同名角色）", findTarget(t2, "thinking")?.kind, "thinking");
+    eq("findTarget 带前缀的角色名", findTarget(t2, "bc:thinking")?.kind, "role");
+    eq("findTarget 裸角色名回退", findTarget(t2, "planner")?.kind, "role");
+  }
+  {
+    const r0 = applyChange(fake, undefined, { model: "p/m1" }, ctx);
+    eq("applyChange 未知目标不抛错，返回 ok:false 并列出可用 target", r0.ok === false && r0.error!.includes("bc:oracle") && r0.error!.includes(THINKING_TARGET_ID), true);
+  }
+
+  // frontmatter 逐行改写：只动目标行，注释与顺序原样保留；清除后回到原样
+  const src0 = readFileSync(join(dir, "reviewer.md"), "utf-8");
+  const s1 = setFrontmatterField(src0, "model", "p/m1");
+  eq("setFrontmatterField 追加并保留注释", s1, "---\nname: reviewer\ndescription: 测试角色 reviewer\n# 用户手写的注释，改 model 时必须保留\nmodel: p/m1\n---\n你是一名测试。\n");
+  eq("setFrontmatterField 覆盖已有值", setFrontmatterField(s1, "model", "p/m2").split("\n").filter((l) => l.startsWith("model:")), ["model: p/m2"]);
+  eq("setFrontmatterField 清除回到原样", setFrontmatterField(s1, "model", null), src0);
+  eq("setFrontmatterField 全部清除后 frontmatter 整段移除", setFrontmatterField("---\nmodel: p/m1\n---\n正文\n", "model", null), "正文\n");
+  eq("setFrontmatterField 没有 frontmatter 时新建", setFrontmatterField("正文\n", "thinking", "max"), "---\nthinking: max\n---\n正文\n");
+  // 与 pi 的 extractFrontmatter 同口径：这三种文件 pi 都能正常读，改写不能把它们写坏（reviewer 实测）
+  // BOM：不能在文件最前面再新建一块 frontmatter（否则 pi 读到新的、丢 name/description）
+  const bom = setFrontmatterField("\uFEFF---\nname: x\ndescription: d\n---\n正文\n", "model", "p/m");
+  eq("BOM 文件：不新建第二块 frontmatter", bom.split("\n---").length, 2);
+  eq("BOM 文件：改在原有块里且 BOM 保留", bom, "\uFEFF---\nname: x\ndescription: d\nmodel: p/m\n---\n正文\n");
+  // 结束行带尾随空格
+  const trail = setFrontmatterField("---\nname: x\ndescription: d\n---  \n正文\n", "model", "p/m");
+  eq("结束行尾随空格：改在原有块里", trail.split("\n---").length, 2);
+  eq("结束行尾随空格：结果正确", trail, "---\nname: x\ndescription: d\nmodel: p/m\n---\n正文\n");
+  // CRLF：frontmatter 重拼沿用 CRLF，不产生混合换行
+  const crlf = setFrontmatterField("---\r\nname: x\r\n---\r\n正文1\r\n正文2\r\n", "model", "p/m");
+  eq("CRLF 文件：沿用 CRLF", crlf, "---\r\nname: x\r\nmodel: p/m\r\n---\r\n正文1\r\n正文2\r\n");
+  eq("CRLF 文件：无混合换行", /(?<!\r)\n/.test(crlf), false);
+
+  // 写入：单角色 set / reset，批量 thinking；写完的文件要能被原样读回
+  const r1 = applyChange(fake, findTarget(targets, "bc:reviewer")!, { model: "p/m1", thinking: "high" }, ctx);
+  eq("applyChange 单角色 ok", r1.ok, true);
+  eq("applyChange 单角色写进文件", readFileSync(join(dir, "reviewer.md"), "utf-8").split("\n").filter((l) => /^(model|thinking):/.test(l)), ["model: p/m1", "thinking: high"]);
+  eq("applyChange 汇报含 target 与文件", r1.summary.includes("bc:reviewer") && r1.summary.includes(join(dir, "reviewer.md")), true);
+  eq("applyChange 模型不在注册表 → 仅警告不阻断", r1.warning?.includes("p/m1") ?? false, true);
+  eq("applyChange 拒绝非法 thinking", applyChange(fake, findTarget(targets, "bc:reviewer")!, { thinking: "nope" }, ctx).ok, false);
+  eq("applyChange 角色文件不存在 → 报错指路不乱写", applyChange([{ ...fake[0], filePath: join(dir, "nope.md") }], { kind: "role", id: "bc:nope", short: "bc:nope", role: "nope", file: join(dir, "nope.md"), supportsThinking: true }, { model: "p/m1" }, ctx).ok, false);
+  const rT = applyChange(fake, findTarget(targets, THINKING_TARGET_ID)!, { thinking: "medium" }, ctx);
+  eq("applyChange bc:thinking 写全部角色文件", rT.ok && roles.every((r) => readFileSync(join(dir, `${r}.md`), "utf-8").includes("thinking: medium")), true);
+  // 汇总基于刚写的那批（不重新 discoverAgents：那读的是 ~/.pi/agent/agents，与这里的临时目录无关）
+  eq("applyChange bc:thinking 汇总 = 刚写入的等级与文件数", rT.summary.includes("thinking=medium") && rT.summary.includes("已写入 5 个角色文件"), true);
+  // 批量写入与单角色同口径：列目标时还在、写之前被删的文件 → 跳过并汇报，不重建成只有 thinking: 的坏文件
+  rmSync(join(dir, "worker.md"));
+  const rMiss = applyChange(fake, findTarget(targets, THINKING_TARGET_ID)!, { thinking: "low" }, ctx);
+  eq("bc:thinking 遇缺失文件：仍 ok", rMiss.ok, true);
+  eq("bc:thinking 遇缺失文件：不重建孤儿文件", existsSync(join(dir, "worker.md")), false);
+  eq("bc:thinking 遇缺失文件：汇总只含已写的（4 个）", rMiss.summary.includes("已写入 4 个角色文件") && rMiss.summary.includes("跳过 1 个") && rMiss.summary.includes("worker.md"), true);
+  eq("bc:thinking 遇缺失文件：其余文件已写入 low", ["oracle", "planner", "researcher", "reviewer"].every((r) => readFileSync(join(dir, `${r}.md`), "utf-8").includes("thinking: low")), true);
+  writeFileSync(join(dir, "worker.md"), "---\nname: worker\ndescription: 测试角色 worker\n---\n你是一名测试。\n");
+  eq("bc:thinking 没有角色时报错而不是假成功", applyChange([], findTarget(buildTargets([]), THINKING_TARGET_ID)!, { thinking: "low" }, ctx).ok, false);
+  eq("bc:thinking 不接受 model", applyChange(fake, findTarget(targets, THINKING_TARGET_ID)!, { model: "p/m1" }, ctx).ok, false);
+  eq("reset 单角色清除 model 与 thinking", (() => { resetTarget(fake, findTarget(targets, "bc:reviewer")!, ctx); return readFileSync(join(dir, "reviewer.md"), "utf-8"); })(), src0);
+  resetTarget(fake, findTarget(targets, THINKING_TARGET_ID)!, ctx);
+  eq("reset bc:thinking 清除全部", roles.every((r) => !/^thinking:/m.test(readFileSync(join(dir, `${r}.md`), "utf-8"))), true);
+  eq("formatResult 错误带 ❌", formatResult({ ok: false, error: "x" }), "❌ x");
+  eq("formatResult 成功含 ✅ 与生效说明", formatResult(r1).startsWith("✅") && formatResult(r1).includes("下次 acp_delegate 派发即生效") && formatResult(r1).includes("⚠"), true);
+
+  // 配置表：列出每个角色 + 批量 thinking；不再出现 Trellis 分组
+  const table = buildTable(fake, ctx);
+  eq("配置表列出全部角色", roles.every((r) => table.includes(`bc:${r}`)), true);
+  eq("配置表含 bc:thinking", table.includes(THINKING_TARGET_ID), true);
+  eq("配置表不含 Trellis", /trellis/i.test(table), false);
+  eq("汇总：全部未设", describeThinkingSummary(fake), "thinking 未设 → pi 默认");
+  eq("汇总：一致", describeThinkingSummary(fake.map((a) => ({ ...a, thinking: "high" }))), "thinking=high");
+  eq("汇总：不一致逐个列出", describeThinkingSummary([{ ...fake[0], thinking: "high" }, { ...fake[1] }]), "oracle=high · planner=(未设)");
+
+  rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(fails === 0 ? "\n全部通过" : `\n${fails} 项失败`);

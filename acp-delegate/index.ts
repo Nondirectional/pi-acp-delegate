@@ -11,6 +11,10 @@
  *   acp_delegate_wait     阻塞等某个 run 结束并取结果（唯一的取结果途径，没有"查状态"工具）。
  *   acp_delegate_cancel   取消运行中/排队中的 run。
  *
+ * 角色模型配置（submodel.ts）：/submodel 命令与 subagent_models 工具，按角色改 model / thinking。
+ * 原先是独立扩展 subagent-models（与 acp-delegate 同包、两个入口），现已并入本入口——两者唯一的
+ * 交点就是角色文件的 frontmatter，拆成两个扩展没有收益，反而多一处入口清单要同步。
+ *
  * 上下文管理：子代理是独立的 pi 进程，用它自己的原生压缩；本扩展不做任何压缩。
  *
  * 文件布局见 design 文档；本文件只做装配。
@@ -38,6 +42,7 @@ import {
 import { DELEGATE_SYSTEM_NOTE, NOTIFY_CUSTOM_TYPE, Notifier, alreadyDelivered, formatWaitBody } from "./notify.ts";
 import { Runner, type DelegateRun } from "./runner.ts";
 import { fleetSnapshot, fmtDuration, plain, widgetLines, widgetModel, widgetSegments } from "./fleet.ts";
+import { registerSubmodel } from "./submodel.ts";
 
 // pi-tui 由 pi 宿主以 ESM 别名提供（jiti 模块映射），createRequire 走的是 CJS 解析，看不到它——
 // 曾经因此一直 require 失败、/acp-fleet overlay 从没真正显示过。改用动态 import()，结果缓存在模块级；
@@ -429,6 +434,10 @@ export default function (pi: ExtensionAPI) {
       return res;
     },
   });
+
+  // ── /submodel 与 subagent_models：按角色切换模型 / 思考等级（submodel.ts）────
+  // 角色文件每次派发现读，所以改完下一次 acp_delegate 即生效，不需要重启会话。
+  registerSubmodel(pi);
 
   // ── 系统提示附录：让模型懂通知的规矩 ─────────────────────────────────
   // 用 sections 而不是返回 systemPrompt：pi 会按 section 做 diff 与前缀缓存，

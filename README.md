@@ -2,12 +2,15 @@
 
 给 [pi coding agent](https://pi.dev) 的异步子代理派发扩展。主会话当"指挥官"，把调研 / 实现 / 评审这类边界清晰的工作交给干净上下文的子代理并行做，主会话只看结论。
 
-提供两个扩展：
+一个扩展，提供：
 
-| 扩展 | 作用 |
+| 类别 | 内容 |
 |---|---|
-| **acp-delegate** | `acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel` 三个工具；5 个内置角色；`/acp-fleet` 运行列表 |
-| **subagent-models** | `/submodel` 命令与 `subagent_models` 工具：按角色切换模型 / 思考等级 |
+| 工具 | `acp_delegate` / `acp_delegate_wait` / `acp_delegate_cancel`：派发、等待、取消；`subagent_models`：按角色切换模型 / 思考等级 |
+| 命令 | `/acp-fleet` 运行列表；`/submodel` 角色模型配置 |
+| 角色 | 5 个内置角色（reviewer / researcher / worker / planner / oracle） |
+
+`/submodel` 与 `subagent_models` 原先是同包的独立扩展 subagent-models（还管 Trellis 的子代理模型），现已并入本扩展并**只管本扩展自己的角色**：两者唯一的交点就是角色文件的 frontmatter，拆成两个入口没有收益。
 
 工具名与参数沿袭自本包的前身方案（一个把异步子代理和上下文压缩捆在一起的 pi 扩展）自带的 `acp_delegate`，但**不含任何上下文压缩**——子代理是独立的 pi 进程，用它自己的原生压缩。写这个包的原因就是只想要那套子代理、不想要压缩。
 
@@ -74,11 +77,16 @@ frontmatter 支持 `include: [name, …]`：把共享提示词片段拼进系统
 
 ```bash
 /submodel set bc:reviewer provider/model-id high     # 写 reviewer.md 的 frontmatter，下次派发即生效
-/submodel set bc:thinking medium                      # 5 个角色一起改
+/submodel set bc:thinking medium                      # 全部角色（含项目级）一起改
 /submodel list
 ```
 
 `bc:` 这个前缀是历史命名（沿袭自前身方案的配置命名），现在就是"acp_delegate 角色"的意思。模型串支持 `provider/id:<thinking>` 后缀。
+
+- 目标清单来自角色发现（`discoverAgents`），所以**项目级** `.pi/agents/` 的自定义角色同样可以 `/submodel set bc:<name> …`，写入的是该角色实际生效的那份文件。
+- `bc:thinking` 批量改的是**全部**角色（含项目级）的 `thinking:`。
+- 只在主会话可用：子代理进程里调用会被告知"由主会话管理"，与「禁止嵌套派发」同一口径。
+- 早先版本还支持 `trellis:*` / `trellis-claude:*` 目标，随合并一并移除。
 
 ### 运行约束（环境变量）
 
@@ -155,9 +163,9 @@ acp-delegate/
 ├── events.ts       pi --mode json 事件流解析
 ├── notify.ts       完成通知：合并投递、去重状态机、notifyIfRead、恢复提示
 ├── fleet.ts        /acp-fleet 与 widget：列布局（按可见宽度截断、窄屏让位）与纯文本行
+├── submodel.ts     /submodel 与 subagent_models：按角色改 frontmatter 的 model / thinking
 ├── agents/         内置角色模板
 └── scripts/        selftest.sh（纯函数自检）、rpc-*.mjs（RPC 端到端）、tui-widget-smoke.sh（真 TUI 渲染流冒烟）
-subagent-models/index.ts   /submodel
 ```
 
 `scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume / widget 内容），需要能连到模型。

@@ -207,9 +207,8 @@ export function extensionDir(): string {
 }
 
 /**
- * 包根目录（含 package.json）。本包把两个扩展放在 <root>/acp-delegate 与 <root>/subagent-models，
- * 所以包根就是 extensionDir() 的上一级；裸目录安装（没有 package.json）时也这么返回，
- * 调用方（runner.packageExtensionEntries）读不到清单会自己兑底。
+ * 包根目录（含 package.json）。扩展放在 <root>/acp-delegate，所以包根就是 extensionDir() 的上一级；
+ * 裸目录安装（没有 package.json）时也这么返回，调用方（runner.packageExtensionEntries）读不到清单会自己兜底。
  */
 export function packageDir(): string {
   return dirname(extensionDir());

@@ -214,7 +214,7 @@ export function buildChildEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
  *    路径的同一扩展，必撞。只能 `-ne -e <仓库入口…>`：子进程只跑父这份扩展，其它扩展丢失——
  *    开发态可接受，且与父用 `-ne` 起时行为一致。判定依据就是 process.argv 里的 -e 是否指向本包。
  *
- * 入口清单以 package.json 的 pi.extensions 为准（本包有两个扩展入口）；读不到清单时退回
+ * 入口清单以 package.json 的 pi.extensions 为准（本包只有一个入口）；读不到清单时退回
  * `<dir>/index.ts`；一个入口都凑不出来就返回空数组，让子进程走默认发现（旧行为）。
  */
 export function extensionArgsForChild(pkgDir: string, argv: string[] = process.argv): string[] {
