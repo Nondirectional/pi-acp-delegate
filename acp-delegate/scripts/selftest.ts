@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec, currentDepth, isSubagent, shouldInjectSystemNote, DEPTH_ENV } from "../config.ts";
+import { resolvePolicy, resolveRunModel, formatModelArg, resolveWaitTimeoutMs, resolvePerCallTimeoutMs, splitModelSpec, currentDepth, isSubagent, shouldInjectSystemNote, resolveErrorStreakLimit, PI_DEFAULT_MAX_RETRIES, DEPTH_ENV } from "../config.ts";
 import { discoverAgents, findAgent, installBuiltinAgents, builtinAgentTemplates, resolveIncludes, installSharedFragments, extensionDir } from "../agents.ts";
 import { applyEventLine, newEventState, assistantText } from "../events.ts";
 import { Gate, taskTitle, taskWithProtocol, buildChildEnv, buildPiArgs, extensionArgsForChild, extensionLoadedViaArgv, packageExtensionEntries } from "../runner.ts";
@@ -16,7 +16,7 @@ import { formatRunSection, alreadyDelivered, Notifier, DELEGATE_SYSTEM_NOTE } fr
 import { orderRuns, widgetLines, widgetModel, widgetRow, widgetSegments, widgetLine, oneLine, WIDGET_MAX_ROWS } from "../fleet.ts";
 import type { Policy } from "../config.ts";
 import type { AgentConfig } from "../agents.ts";
-import type { Runner, DelegateRun } from "../runner.ts";
+import { Runner, type DelegateRun } from "../runner.ts";
 
 /** 去掉 ANSI（truncateToWidth 截断时会在省略号前插 reset）。 */
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
@@ -28,7 +28,7 @@ function eq(name: string, got: unknown, want: unknown) {
 }
 
 // config
-eq("policy 默认", resolvePolicy({}), { maxDepth: 2, syncTimeoutMs: 300000, idleTimeoutMs: 300000, asyncTimeoutMs: 1800000, maxConcurrent: Infinity, notifyIfRead: "skip", fleetShortcut: "ctrl+alt+d", notifyCoalesceMs: 300 });
+eq("policy 默认", resolvePolicy({}), { maxDepth: 2, syncTimeoutMs: 300000, idleTimeoutMs: 300000, asyncTimeoutMs: 1800000, maxConcurrent: Infinity, notifyIfRead: "skip", fleetShortcut: "ctrl+alt+d", notifyCoalesceMs: 300, errorStreakLimit: "auto", terminalGraceMs: 10000 });
 eq("policy env 覆盖", resolvePolicy({ PI_ACP_DELEGATE_MAX_DEPTH: "3", PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES: "0", PI_ACP_DELEGATE_MAX_CONCURRENT: "2" }).maxDepth, 3);
 eq("policy 0 关闭", resolvePolicy({ PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES: "0" }).asyncTimeoutMs, null);
 eq("policy 非法回退", resolvePolicy({ PI_ACP_DELEGATE_MAX_DEPTH: "abc" }).maxDepth, 2);
@@ -48,6 +48,46 @@ eq("env notifyIfRead", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_IF_READ: "always" 
 eq("env notifyIfRead 非法回退", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_IF_READ: "maybe" }).notifyIfRead, "skip");
 eq("env fleetShortcut 空串禁用", resolvePolicy({ PI_ACP_DELEGATE_FLEET_SHORTCUT: "" }).fleetShortcut, "");
 eq("env notifyCoalesceMs", resolvePolicy({ PI_ACP_DELEGATE_NOTIFY_COALESCE_MS: "50" }).notifyCoalesceMs, 50);
+// 看门狗旋钮：连续错误阈值（数字 / auto / 0 关闭）与终局失败宽限（秒）
+{
+  eq("ERROR_STREAK 缺省 auto（跟随 pi 的 retry.maxRetries）", resolvePolicy({}).errorStreakLimit, "auto");
+  eq("ERROR_STREAK=5 直通", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: "5" }).errorStreakLimit, 5);
+  eq("ERROR_STREAK=0 关闭", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: "0" }).errorStreakLimit, 0);
+  eq("ERROR_STREAK=AUTO 大小写不敏感", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: " AUTO " }).errorStreakLimit, "auto");
+  eq("ERROR_STREAK=abc 回退 auto（不能回退成关闭）", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: "abc" }).errorStreakLimit, "auto");
+  eq("ERROR_STREAK=-1 回退 auto", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: "-1" }).errorStreakLimit, "auto");
+  eq("ERROR_STREAK=1.5 回退 auto", resolvePolicy({ PI_ACP_DELEGATE_ERROR_STREAK: "1.5" }).errorStreakLimit, "auto");
+  eq("TERMINAL_GRACE_SECONDS 缺省 10s", resolvePolicy({}).terminalGraceMs, 10000);
+  eq("TERMINAL_GRACE_SECONDS=3 → 3000ms", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "3" }).terminalGraceMs, 3000);
+  eq("TERMINAL_GRACE_SECONDS=0 = 不设宽限", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "0" }).terminalGraceMs, 0);
+  eq("TERMINAL_GRACE_SECONDS 非法回退", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "x" }).terminalGraceMs, 10000);
+  eq("TERMINAL_GRACE_SECONDS=-1 回退", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "-1" }).terminalGraceMs, 10000);
+  eq("TERMINAL_GRACE_SECONDS 小数回退", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "1.5" }).terminalGraceMs, 10000);
+  // 超大秒数夹到 setTimeout 上限（2^31−1 ms）：不夹的话 Node 会告警并立即触发，"配大点"反而变成立即杀
+  eq("TERMINAL_GRACE_SECONDS 超大夹到 setTimeout 上限", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "1e9" }).terminalGraceMs, 0x7fffffff);
+  eq("TERMINAL_GRACE_SECONDS 正常大值不夹", resolvePolicy({ PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS: "86400" }).terminalGraceMs, 86_400_000);
+  // auto 的解析：严格大于 pi 的 maxRetries + 1（不抢在 pi 最后一次合法重试之前），再留 1 次余量
+  eq("auto: pi 默认 3 → 5", resolveErrorStreakLimit("auto", PI_DEFAULT_MAX_RETRIES), 5);
+  eq("auto: 本机 10 → 12", resolveErrorStreakLimit("auto", 10), 12);
+  eq("auto: pi 关闭重试(0) → 2（单次瞬时错误仍有余量）", resolveErrorStreakLimit("auto", 0), 2);
+  eq("auto: 读不到 pi 设置 → 按默认 3 算 5", resolveErrorStreakLimit("auto", undefined), 5);
+  eq("auto: NaN/非法 → 按默认算", resolveErrorStreakLimit("auto", NaN), 5);
+  eq("auto: 小数向下取整", resolveErrorStreakLimit("auto", 2.9), 4);
+  eq("固定值不受 pi 设置影响", resolveErrorStreakLimit(7, 10), 7);
+  eq("固定 0（关闭）不受 pi 设置影响", resolveErrorStreakLimit(0, 10), 0);
+  // Runner 阈值的懒解析：构造时不读 pi；setErrorStreakLimit 之后生效；未解析时按 pi 默认值
+  const mkRunner = (p: Partial<Policy>) => new Runner(resolvePolicy(p));
+  eq("Runner 未解析时 effectiveStreakLimit 按 pi 默认值", mkRunner({}).effectiveStreakLimit, 5);
+  eq("Runner setErrorStreakLimit(10) → 12", mkRunner({}).setErrorStreakLimit(10), 12);
+  const r2 = mkRunner({ PI_ACP_DELEGATE_ERROR_STREAK: "4" });
+  eq("Runner 固定阈值：setErrorStreakLimit 不改它", r2.setErrorStreakLimit(10), 4);
+  eq("Runner 固定阈值：effective 不变", r2.effectiveStreakLimit, 4);
+  const r3 = mkRunner({ PI_ACP_DELEGATE_ERROR_STREAK: "0" });
+  eq("Runner 关闭：始终 0", [r3.setErrorStreakLimit(10), r3.effectiveStreakLimit], [0, 0]);
+  const r4 = mkRunner({});
+  r4.setErrorStreakLimit(undefined);
+  eq("Runner 读不到 pi 设置 → 5", r4.effectiveStreakLimit, 5);
+}
 // 阶段 1：嵌套深度解析 + 系统提示注入守卫（子代理不该被告知"你可以派发"）
 eq("depth 未设 → 0", currentDepth({}), 0);
 eq("depth 空串 → 0", currentDepth({ [DEPTH_ENV]: "" }), 0);
@@ -209,6 +249,130 @@ eq("activity 记了工具调用", act.includes("read(path=\"x.ts\")"), true);
   eq("工具名不是问号", !/→ \?/.test(a2), true);
 }
 eq("非 JSON 行不崩", applyEventLine("some warning text", st, sink), false);
+// provider 错误的权威信号：message_end(assistant).stopReason / errorMessage；终局失败看 agent_end.willRetry
+// 背景（实测 pi 1.9）：JSON 模式下 provider 报错也 exit 0，只有预检失败才 exit 1——所以 exit code 说明不了成败。
+{
+  const k = { out: { write: () => {} }, activity: { write: (c: string) => { act += c; } } };
+  const md = (s: ReturnType<typeof newEventState>, o: object) =>
+    applyEventLine(JSON.stringify({ type: "message_end", message: { role: "assistant", ...o } }), s, k);
+  const ae = (s: ReturnType<typeof newEventState>, o: object) => applyEventLine(JSON.stringify({ type: "agent_end", ...o }), s, k);
+  const err = (msg: string, content: unknown[] = []) => ({ role: "assistant", stopReason: "error", errorMessage: msg, content });
+
+  // 连续 error 累计 streak；errorMessage 进 errors（失败通知的错误摘录靠它）与活动日志
+  const s3 = newEventState();
+  md(s3, { stopReason: "error", errorMessage: "403: Forbidden" });
+  md(s3, { stopReason: "error", errorMessage: "500: oops" });
+  eq("连续 error 累计 streak", s3.errorStreak, 2);
+  eq("lastStopReason 记录", s3.lastStopReason, "error");
+  eq("最后一次 error 原文", s3.lastErrorMessage, "500: oops");
+  eq("errorMessage 进 errors（通知错误摘录靠它）", s3.errors, ["403: Forbidden", "500: oops"]);
+  eq("活动日志记了 !! 错误行", act.includes("!! 403: Forbidden") && act.includes("!! 500: oops"), true);
+  eq("从未成功时 firstSuccessAt=0", s3.firstSuccessAt, 0);
+  // aborted 来自用户中止，不是 provider 的错：不动 streak、不记成功
+  md(s3, { stopReason: "aborted" });
+  eq("aborted 不清零 streak", s3.errorStreak, 2);
+  eq("aborted 不记为成功", s3.firstSuccessAt, 0);
+  // 成功一次清零 streak 并记 firstSuccessAt
+  md(s3, { stopReason: "toolUse", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }] });
+  eq("成功一次清零 streak", s3.errorStreak, 0);
+  eq("成功一次记 firstSuccessAt", s3.firstSuccessAt > 0, true);
+  // 没有 errorMessage 的 error 也计数，但不往 errors 里塞空串
+  const s3b = newEventState();
+  md(s3b, { stopReason: "error" });
+  eq("无 errorMessage 的 error 也计数", [s3b.errorStreak, s3b.errors.length, s3b.lastErrorMessage], [1, 0, undefined]);
+
+  // agent_end.willRetry：重试中的每一轮都是 true，不是终局
+  const s4 = newEventState();
+  md(s4, { stopReason: "error", errorMessage: "500" });
+  ae(s4, { messages: [err("500")], willRetry: true });
+  eq("willRetry=true 不置 terminalError（pi 还在重试）", s4.terminalError, undefined);
+  eq("willRetry 记录为 true", s4.willRetry, true);
+  // 缺字段 = 不知道，绝不能当成 false（老版本 pi / 裁剪过的事件）：否则每个中间轮都被判终局
+  const s5 = newEventState();
+  ae(s5, { messages: [err("500")] });
+  eq("willRetry 缺字段不当终局（保守）", s5.terminalError, undefined);
+  eq("willRetry 缺字段保持 undefined", s5.willRetry, undefined);
+  // 终局：willRetry=false + 末条 assistant 是 error
+  const s6 = newEventState();
+  md(s6, { stopReason: "error", errorMessage: "403: Forbidden" });
+  ae(s6, { messages: [{ role: "user", content: [] }, err("403: Forbidden")], willRetry: false });
+  eq("willRetry=false + 末条 error → terminalError", s6.terminalError, "403: Forbidden");
+  // agent_end 被中止（Esc）不算 provider 终局失败
+  const s7 = newEventState();
+  ae(s7, { messages: [err("x")], willRetry: false, aborted: true });
+  eq("aborted 的 agent_end 不置 terminalError", s7.terminalError, undefined);
+  eq("aborted 标记置位", s7.aborted, true);
+  // 权威全文跳过 error 消息：流式断连前吐的半截文本不是交付
+  const s8 = newEventState();
+  ae(s8, {
+    messages: [
+      { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "" }, { type: "toolCall", id: "c", name: "ls", arguments: {} }] },
+      { role: "toolResult", toolCallId: "c", toolName: "ls", content: [{ type: "text", text: "ok" }] },
+      { role: "assistant", content: [{ type: "text", text: "真正的结论" }] },
+      err("500", [{ type: "text", text: "半截" }]),
+    ],
+    willRetry: false,
+  });
+  eq("finalText 跳过 error 消息（不取半截）", s8.finalText, "真正的结论");
+  eq("末条 error 仍判终局（哪怕前面有文本）", s8.terminalError, "500");
+  // 正常完成：末条 stop，无 terminalError
+  const s9 = newEventState();
+  md(s9, { stopReason: "stop", content: [{ type: "text", text: "完成" }] });
+  ae(s9, { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "完成" }] }], willRetry: false });
+  eq("正常完成无 terminalError", [s9.terminalError, s9.lastStopReason, s9.finalText], [undefined, "stop", "完成"]);
+  // pi 的自动重试事件只记活动日志（它是"为什么跑了这么久"的证据）
+  applyEventLine(JSON.stringify({ type: "auto_retry_start", attempt: 3, maxAttempts: 10, delayMs: 8000, errorMessage: "ETIMEDOUT" }), s9, k);
+  applyEventLine(JSON.stringify({ type: "auto_retry_end", success: true, attempt: 3 }), s9, k);
+  eq("auto_retry 记活动日志", act.includes("⏳ 自动重试 3/10，8.0s 后：ETIMEDOUT") && act.includes("自动重试成功"), true);
+  eq("auto_retry 不动 streak", s9.errorStreak, 0);
+  eq("agent_end (will retry) 标注", act.includes("agent_end (will retry)"), true);
+
+  // 防误杀回归锁：error → pi 自动重试 → 成功 → 正常完成，全链路不得出现 terminalError，末态必须像正常完成
+  const s10 = newEventState();
+  md(s10, { stopReason: "error", errorMessage: "500 oops" });
+  ae(s10, { messages: [err("500 oops")], willRetry: true });
+  applyEventLine(JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "500 oops" }), s10, k);
+  applyEventLine(JSON.stringify({ type: "agent_start" }), s10, k);
+  md(s10, { stopReason: "toolUse", content: [{ type: "toolCall", id: "c", name: "read", arguments: {} }] });
+  ae(s10, { messages: [{ role: "assistant", stopReason: "toolUse", content: [] }], willRetry: false });
+  md(s10, { stopReason: "stop", content: [{ type: "text", text: "修好了" }] });
+  ae(s10, { messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "修好了" }] }], willRetry: false });
+  eq("重试成功链路：terminalError 始终未置", s10.terminalError, undefined);
+  eq("重试成功链路：lastStopReason 最终为 stop（close 据此判 completed）", s10.lastStopReason, "stop");
+  eq("重试成功链路：firstSuccessAt>0（之后看门狗永久短路）", s10.firstSuccessAt > 0, true);
+  eq("重试成功链路：errorStreak 清零", s10.errorStreak, 0);
+  eq("重试成功链路：finalText 是成功后的文本", s10.finalText, "修好了");
+
+  // 上下文溢出恢复：agent_end.willRetry=false 之后 pi 还会"压缩后续跑"一次，中间要调 LLM 做摘要。
+  // 这时不能当终局（否则在 pi 自我修复时把它杀掉）；只有二次溢出 compaction_end(willRetry=false,errorMessage) 才是终局。
+  const s11 = newEventState();
+  md(s11, { stopReason: "error", errorMessage: "prompt is too long: 250000 tokens > maximum context length" });
+  ae(s11, { messages: [err("prompt is too long")], willRetry: false });
+  eq("溢出首次：agent_end(willRetry=false) 先置 terminalError", !!s11.terminalError, true);
+  applyEventLine(JSON.stringify({ type: "compaction_start", reason: "overflow" }), s11, k);
+  eq("compaction_start 撤销终局判定", s11.terminalError, undefined);
+  eq("compaction_start 置 compacting", s11.compacting, true);
+  applyEventLine(JSON.stringify({ type: "compaction_end", reason: "overflow", result: {}, aborted: false, willRetry: true }), s11, k);
+  eq("compaction_end(willRetry=true)：仍是待续跑，不置终局", [s11.terminalError, s11.compacting], [undefined, false]);
+  // 续跑成功
+  md(s11, { stopReason: "stop", content: [{ type: "text", text: "压缩后完成" }] });
+  eq("溢出后续跑成功：lastStopReason=stop", s11.lastStopReason, "stop");
+  // 二次溢出：pi 明确放弃
+  const s12 = newEventState();
+  md(s12, { stopReason: "error", errorMessage: "prompt is too long" });
+  applyEventLine(JSON.stringify({ type: "compaction_start", reason: "overflow" }), s12, k);
+  applyEventLine(JSON.stringify({ type: "compaction_end", reason: "overflow", result: undefined, aborted: false, willRetry: false, errorMessage: "Context overflow recovery failed after one compact-and-retry attempt." }), s12, k);
+  eq("二次溢出 compaction_end(willRetry=false,errorMessage) → 终局", s12.terminalError, "Context overflow recovery failed after one compact-and-retry attempt.");
+  eq("二次溢出：lastStopReason 置 error（close 据此判 failed）", s12.lastStopReason, "error");
+  eq("二次溢出：errorMessage 进 errors", s12.errors.some((x) => x.includes("recovery failed")), true);
+  // 手动 / 阈值压缩（非溢出）不碰终局
+  const s13 = newEventState();
+  applyEventLine(JSON.stringify({ type: "compaction_start", reason: "threshold" }), s13, k);
+  applyEventLine(JSON.stringify({ type: "compaction_end", reason: "threshold", result: {}, aborted: false, willRetry: false }), s13, k);
+  eq("阈值压缩不动 terminalError", [s13.terminalError, s13.compacting, s13.lastStopReason], [undefined, false, undefined]);
+  // 未置 terminalError 时 compaction_start 不多写日志
+  eq("未置终局时 compaction_start 不写撤销日志", act.split("撤销终局判定").length - 1, 1);
+}
 eq("assistantText 跳过 thinking", assistantText({ content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "y" }] }), "y");
 
 // gate
