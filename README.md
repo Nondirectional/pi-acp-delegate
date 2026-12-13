@@ -100,8 +100,25 @@ frontmatter 支持 `include: [name, …]`：把共享提示词片段拼进系统
 | `PI_ACP_DELEGATE_NOTIFY_IF_READ` | skip | 模型已 `read` 过结果文件就不补发通知；`always` 关闭此行为 |
 | `PI_ACP_DELEGATE_FLEET_SHORTCUT` | ctrl+alt+d | 空串 = 不注册快捷键 |
 | `PI_ACP_DELEGATE_NOTIFY_COALESCE_MS` | 300 | 多个 run 在窗口内完成 → 合并成一条通知 |
+| `PI_ACP_DELEGATE_ERROR_STREAK` | auto | 连续错误看门狗：整 run **从未成功过一次请求**、又连续 N 次 provider 报错就提前收工。`auto` = pi 的 `retry.maxRetries + 2`；填数字则固定；`0` = 关闭。见下文 |
+| `PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS` | 10 | pi 已判定"不会再重试"却不退出时的宽限秒数；`0` = 不设宽限，只等 pi 自己退 |
 
 时限类设 `0` = 关闭。非法值只告警并回退默认，不会让会话起不来。
+
+#### 看门狗：五道，各管什么
+
+| 看门狗 | 管什么 | 默认 |
+|---|---|---|
+| 空闲 | 子进程多久没有 stdout 输出就杀 | 5m |
+| 同步 / 异步硬时限 | 总时长封顶 | 5m / 30m |
+| **终局失败宽限** | pi 明确放弃（`agent_end.willRetry=false` 且末条 assistant 是 error）后还不退出，等这么久再杀 | 10s |
+| **连续错误** | 从未成功过一次请求、又连错到阈值——不再干等 pi 的退避重试 | auto |
+
+后两道是新加的，起因是一个真实故障：provider 持续报错时 pi 会**自动重试**（次数由你的 pi 设置 `retry.maxRetries` 决定，默认 3，本机设了 10），每次重试都有新的事件输出 → 空闲看门狗永远不触发 → 单次请求再叠加超时，一路把硬时限吃满。
+
+**`ERROR_STREAK` 的 N 怎么取**：必须**大于你 pi 的 `retry.maxRetries + 1`**，否则一次正常重试（比如 429 → 429 → 429 → 成功）就会被误杀。`auto` 就是按这个规则算的：默认 3 → N=5；本机 10 → N=12。填固定数字时自己心算。只在"整 run 从未成功过一次请求"时生效——模型正常响应过一次之后再出错，`.out` 与会话文件里已有成果、续跑价值高，交给 pi 自己的重试与硬时限。
+
+**为什么成败不看 exit code**：pi 的 JSON 模式下 provider 报错也 `exit 0`（只有预检失败，如 model 不存在 / 无 API key，才 exit 1）。扩展现在以 `stopReason` 为准：末条 assistant 是 error 就判 failed，provider 的错误原文（403 / 500 / 限流）直接进失败通知的错误摘录。以前这种 run 要么只有一个光秃秃的 `NO_FINAL_OUTPUT`，要么——如果 provider 流式吐了半截文本再报错——被误判成 `completed`。
 
 ### RPC 宿主下的异步派发
 
@@ -158,12 +175,13 @@ RPC 宿主（IDE、daemon、自己的客户端）通常是"一个任务拉一个
 
 ### 环境变量
 
-全局旋钮只走环境变量：`PI_ACP_DELEGATE_{MAX_DEPTH,SYNC_TIMEOUT_MINUTES,IDLE_TIMEOUT_MINUTES,ASYNC_TIMEOUT_MINUTES,MAX_CONCURRENT,NOTIFY_IF_READ,FLEET_SHORTCUT,NOTIFY_COALESCE_MS}`，`0` = 关闭时限。逐项含义与默认值见上文「用法 → 运行约束（环境变量）」。
+全局旋钮只走环境变量：`PI_ACP_DELEGATE_{MAX_DEPTH,SYNC_TIMEOUT_MINUTES,IDLE_TIMEOUT_MINUTES,ASYNC_TIMEOUT_MINUTES,MAX_CONCURRENT,NOTIFY_IF_READ,FLEET_SHORTCUT,NOTIFY_COALESCE_MS,ERROR_STREAK,TERMINAL_GRACE_SECONDS}`，`0` = 关闭时限。逐项含义与默认值见上文「用法 → 运行约束（环境变量）」。
 
 ### 自检与测试
 
 - 不调模型：`bash scripts/selftest.sh`，期望最后一行"全部通过"。脚本把源码镜像到 `/tmp` 后用 pi 自带的 jiti 加载（与 pi 加载扩展同一条路径；裸 node 看不到 `@earendil-works/pi-ai` 的 `Type` 导出）。若失败项形如 `本机角色文件不重复守则：<路径> 无「…」`，不是代码坏了，是本机 `~/.pi/agent/agents/` 里的角色文件落后于包内模板，按 [改了角色模板之后](#改了角色模板之后) 同步
 - RPC 端到端（需要能连到模型）：`node scripts/rpc-{async-test,scenarios,settle-test,resume-test,widget-test}.mjs`
+- 看门狗（直接驱动 Runner，不起主会话）：`node scripts/runner-watchdog-test.mjs [A] [B]`——A 用坏 key 复现 provider 403 终局（需能访问 api.groq.com），B 用 `127.0.0.1:9` 复现连续错误被提前杀（不碰网络）
 - 真 TUI：`bash scripts/tui-widget-smoke.sh`
 - 以上命令都在 `acp-delegate/` 目录下执行
 
@@ -220,13 +238,13 @@ acp-delegate/
 ├── index.ts        装配：工具 / 命令 / 快捷键 / 事件钩子
 ├── agents.ts       角色发现与 frontmatter 解析，内置角色安装
 ├── config.ts       策略解析（env > 默认）、模型/思考解析、超时纠偏
-├── runner.ts       子进程生命周期、看门狗、并发闸门、终态判定
-├── events.ts       pi --mode json 事件流解析
+├── runner.ts       子进程生命周期、五道看门狗、并发闸门、终态判定
+├── events.ts       pi --mode json 事件流解析（含 stopReason / willRetry / compaction）
 ├── notify.ts       完成通知：合并投递、去重状态机、notifyIfRead、恢复提示
 ├── fleet.ts        /acp-fleet 与 widget：列布局（按可见宽度截断、窄屏让位）与纯文本行
 ├── submodel.ts     /submodel 与 subagent_models：按角色改 frontmatter 的 model / thinking
 ├── agents/         内置角色模板
-└── scripts/        selftest.sh（纯函数自检）、rpc-*.mjs（RPC 端到端）、tui-widget-smoke.sh（真 TUI 渲染流冒烟）
+└── scripts/        selftest.sh（纯函数自检）、rpc-*.mjs（RPC 端到端）、runner-watchdog-test.mjs（看门狗）、tui-widget-smoke.sh（真 TUI 渲染流冒烟）
 ```
 
 `scripts/rpc-*.mjs` 是用 pi 的 RPC 模式做的端到端测试（异步通知 / 并行 / wait 去重 / cancel / 嵌套 / resume / widget 内容），需要能连到模型。
