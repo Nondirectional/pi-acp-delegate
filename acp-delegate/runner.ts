@@ -4,13 +4,16 @@
  * 职责：
  *   1. 组装 pi CLI 参数（模型、思考等级、工具白名单、角色系统提示词、会话文件）
  *   2. spawn 子进程，prompt 走 stdin（避免 argv 长度上限）
- *   3. 三道看门狗：空闲（多久没输出）、异步硬时限、同步硬时限
+ *   3. 五道看门狗：空闲（多久没输出）、同步/异步硬时限、终局失败宽限、连续错误
+ *      - 前三道是"它太慢"；后两道是"它没救了"：provider 持续报错时 pi 会自动重试（默认 3 次，
+ *        可配到 10 次），期间 stdout 一直有输出、空闲看门狗永远不触发，只能一路跑到硬时限。
  *   4. 并发闸门：同时跑太多子进程会抢 CPU/撞限流，超出的排队（FIFO）
  *   5. cancel：杀进程或从队列摘除
  *
  * 终态判定（RunnerResult.status）：
- *   completed  exit 0 且有回复文本
- *   failed     exit≠0；或 exit 0 但零文本（thinking-only 停止不算交付）；或被看门狗杀
+ *   completed  exit 0、末条 assistant 不是 error、且有回复文本
+ *   failed     exit≠0；或末条 assistant 的 stopReason=error（pi 的 JSON 模式报错也 exit 0，exit code
+ *              说明不了成败）；或 exit 0 但零文本（thinking-only 停止不算交付）；或被看门狗杀
  *   cancelled  被 acp_delegate_cancel 或父会话中止
  *
  * 为什么用 `pi --mode json -p`：pi 官方的一次性模式，输出逐行 JSON，跨平台、无外部依赖，
@@ -22,7 +25,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
 
-import type { Policy } from "./config.ts";
+import { resolveErrorStreakLimit, type Policy } from "./config.ts";
 import { packageDir } from "./agents.ts";
 import { applyEventLine, finalizeOut, newEventState, type EventState } from "./events.ts";
 
@@ -67,6 +70,11 @@ export interface DelegateRun {
   modelUsed?: string;
   /** 已进入通知合并队列，等下一次批量投递。 */
   notifyQueued?: boolean;
+  /**
+   * 本次 run 生效的连续错误阈值（policy.errorStreakLimit 的 "auto" 已落成数字；0 = 关闭）。
+   * 派发时快照：同一个 run 的判定口径不该因中途改设置而变。
+   */
+  errorStreakLimit?: number;
 }
 
 /** 子进程启动所需的一切。create() 时组装好，排队期间原样保存。 */
@@ -333,13 +341,32 @@ export class Runner {
   /** 为 true 时把子进程 argv 写进活动日志，验收"角色模型/工具白名单是否生效"用。 */
   logArgv = true;
 
+  /**
+   * 连续错误看门狗的生效阈值。policy.errorStreakLimit 为 "auto" 时在 session_start 里由 index.ts
+   * 调 setErrorStreakLimit() 落成数字（那时才能读 pi 的 retry.maxRetries）；派发时若仍是 "auto"
+   * （一次性宿主没走 session_start）就按 pi 默认值算。
+   */
+  private streakLimit: number | "auto";
+
   private policy: Policy;
   private cb: RunCallbacks;
   constructor(policy: Policy, cb: RunCallbacks = {}) {
     this.policy = policy;
     this.cb = cb;
+    this.streakLimit = policy.errorStreakLimit;
     mkdirSync(outDir(), { recursive: true });
     mkdirSync(join(outDir(), "sessions"), { recursive: true });
+  }
+
+  /** 把 "auto" 落成数字（见 resolveErrorStreakLimit）。之后新派发的 run 用新阈值。 */
+  setErrorStreakLimit(piMaxRetries: number | undefined): number {
+    this.streakLimit = resolveErrorStreakLimit(this.policy.errorStreakLimit, piMaxRetries);
+    return this.streakLimit;
+  }
+
+  /** 当前生效的连续错误阈值（"auto" 未解析时按 pi 默认值算），只读。 */
+  get effectiveStreakLimit(): number {
+    return typeof this.streakLimit === "number" ? this.streakLimit : resolveErrorStreakLimit("auto", undefined);
   }
 
   get activeCount(): number {
@@ -382,6 +409,7 @@ export class Runner {
       resumedFrom: opts.resumedFrom,
       parentSignal: opts.parentSignal,
       modelUsed: spec.modelArg,
+      errorStreakLimit: this.effectiveStreakLimit,
     };
     this.runs.set(runId, run);
     const hardMs = opts.timeoutMs ?? (spec.sync ? this.policy.syncTimeoutMs : this.policy.asyncTimeoutMs);
@@ -416,6 +444,7 @@ export class Runner {
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const sink = {
       out: { write: (c: string) => appendFileSync(run.outFile, c, "utf-8") },
@@ -423,8 +452,8 @@ export class Runner {
     };
 
     const clearTimers = () => {
-      for (const t of [idleTimer, hardTimer, killTimer]) if (t) clearTimeout(t);
-      idleTimer = hardTimer = killTimer = null;
+      for (const t of [idleTimer, hardTimer, killTimer, graceTimer]) if (t) clearTimeout(t);
+      idleTimer = hardTimer = killTimer = graceTimer = null;
     };
 
     /** 终态落定。只会执行一次；之后的 close/kill 事件全部忽略。 */
@@ -453,7 +482,9 @@ export class Runner {
       run.waiter?.();
     };
     const killTree = (reason: string) => {
-      if (settled) return;
+      // 两道"没救了"看门狗可能在同一个 chunk 里先后触发：保留第一次的原因，
+      // 否则 run.timedOut 被后一次覆盖，通知头上的原因就成了随机的那个。
+      if (settled || run.timedOut) return;
       run.timedOut = reason;
       child.kill("SIGTERM");
       killTimer = setTimeout(() => {
@@ -466,6 +497,46 @@ export class Runner {
       run.cancelRequested = true;
       killTree("parent aborted");
     };    run.parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+
+    // ── "没救了"看门狗（与上面三道"太慢"看门狗互补）────────────────────────
+    //
+    // 为什么需要：provider 持续报错时 pi 会自动重试（默认 3 次，可配到 10 次），每次重试都有新的
+    // agent_start…agent_end 事件，stdout 一直有输出 → 空闲看门狗永远不触发；单次请求再叠加超时，
+    // 就能把硬时限吃满。这两道只认 pi 自己给的"失败"信号，不猜。
+
+    /**
+     * 终局失败宽限：agent_end.willRetry === false 且末条 assistant 是 error，pi 不会再重试，正常情况下
+     * 随后就自己退出。久不退（teardown 卡住，如 MCP 关闭挂死）才杀。只武装一次；0 = 不设宽限。
+     * 不直接 SIGTERM：pi 退出前要走 disposeRuntime（关 MCP、会话落盘），打断它可能丢会话文件。
+     */
+    const armTerminalGrace = () => {
+      if (graceTimer || !run.state.terminalError || this.policy.terminalGraceMs <= 0) return;
+      const sec = Math.round(this.policy.terminalGraceMs / 1000);
+      appendFileSync(run.activityFile, `[grace] pi 已判定终局失败，${sec}s 内未退出则终止\n`, "utf-8");
+      graceTimer = setTimeout(() => killTree(`terminal error, no exit in ${sec}s`), this.policy.terminalGraceMs);
+      graceTimer.unref?.();
+    };
+    /**
+     * 连续错误看门狗：整 run 从未成功过一次请求、又连错到阈值 → 不再干等 pi 的退避重试。
+     * 只管"从未成功"：模型正常响应过一次之后再出错，.out 与会话文件里已有成果、续跑价值高，
+     * 交给 pi 自己的重试与硬时限。阈值默认跟随 pi 的 retry.maxRetries + 2（见 resolveErrorStreakLimit）。
+     */
+    const checkErrorStreak = () => {
+      const limit = run.errorStreakLimit ?? 0;
+      if (limit <= 0 || run.timedOut) return;
+      if (run.state.firstSuccessAt !== 0 || run.state.errorStreak < limit) return;
+      killTree(`error streak ${run.state.errorStreak} (no successful request)`);
+    };
+    const afterEvent = () => {
+      if (run.timedOut) return;
+      // 终局判定被撤销（compaction_start：pi 改走"压缩后续跑"）→ 撤宽限，它还要活一阵
+      if (graceTimer && !run.state.terminalError) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      armTerminalGrace();
+      checkErrorStreak();
+    };
 
     // 空闲看门狗：每收到一行输出就重置。关闭时（null）告警一次——挂死只能靠 cancel。
     const armIdle = () => {
@@ -498,6 +569,9 @@ export class Runner {
       let acted = false;
       for (const l of lines) {
         applyEventLine(l, run.state, sink);
+        // 放在循环内而不是循环后：一个大 chunk 里跨过阈值也要立即处置，不等下一个 chunk
+        if (run.timedOut) break;
+        afterEvent();
         // 只在活动真的变了时通知：流式 delta 一秒能来几十行，逐行回调会让 widget 重建到卡顿
         if (run.state.lastActivity !== before) acted = true;
       }
@@ -527,6 +601,14 @@ export class Runner {
         // 被看门狗杀：pi 收到 SIGTERM 直接退出，stderr 往往是空的——不补这一句，通知里就只有一个
         // 光秃秃的 FAILED 头，错误摘录为空，主会话看不出是"超时"还是"崩了"。
         run.state.errors.push(`看门狗终止（${run.timedOut}）：子代理在时限内没有完成`);
+        finish("failed", code, signal);
+        return;
+      }
+      if (code === 0 && run.state.lastStopReason === "error" && !run.state.compacting) {
+        // 实测（pi 1.9）：JSON 模式下 provider 报错也 exit 0，只有预检失败（model 不存在 / 无 API key）才 exit 1。
+        // stopReason=error 是权威判定，必须排在"exit 0 + 有文本"之前——provider 流式吐了半截文本
+        // 再报错时，finalText 非空，以前会被判成 completed，主会话拿到的是半截话且以为成功了。
+        if (run.state.errors.length === 0) run.state.errors.push(run.state.lastErrorMessage || "TERMINAL_ERROR: 模型请求失败（stopReason=error）");
         finish("failed", code, signal);
         return;
       }

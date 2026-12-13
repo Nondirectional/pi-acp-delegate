@@ -189,6 +189,20 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
+   * 把 policy.errorStreakLimit 的 "auto" 落成数字（跟随 pi 的 retry.maxRetries + 2）。
+   * pi.getSettings() 在扩展加载期会抛 notInitialized，只有 session_start 绑定后才可用，
+   * 所以在 session_start 里调。任何失败都留在 pi 默认值上，不能让会话起不来。
+   */
+  function resolveStreakLimit(): void {
+    try {
+      const s = pi.getSettings?.() as { retry?: { maxRetries?: unknown } } | undefined;
+      runner.setErrorStreakLimit(typeof s?.retry?.maxRetries === "number" ? s.retry.maxRetries : undefined);
+    } catch {
+      runner.setErrorStreakLimit(undefined);
+    }
+  }
+
+  /**
    * 心跳：只要有活 run 就每 60s 写一条 setStatus。
    *
    * 为什么需要它：RPC 宿主（如 nontica daemon）把"stdout 上有任何可解析协议记录"当活动信号，
@@ -627,6 +641,10 @@ export default function (pi: ExtensionAPI) {
   // widget 是会话级 UI：session_start 时装配，session_shutdown 时拆掉。
   // /new、/resume、/reload 都会走这对钩子（旧实例 shutdown → 新实例 start），不会留孤儿组件。
   pi.on("session_start", async (_event, ctx) => {
+    // 连续错误阈值的 "auto" 要读 pi 的 retry.maxRetries：getSettings() 在扩展加载期会抛
+    // notInitialized，只有 session_start 绑定后才可用（bindExtensions 之后才 emit 本事件，
+    // TUI / RPC / print 一次性宿主都走这条路，且都先于任何工具调用）。失败只是留在 pi 默认值上。
+    resolveStreakLimit();
     if (!ctx.hasUI) return; // print/json 没有 UI，什么都不做
     widgetUi = ctx.ui;
     if (ctx.mode !== "tui") return; // RPC：只走 pushWidgetLines 的字符串数组

@@ -33,9 +33,26 @@ export interface Policy {
   fleetShortcut: string;
   /** 多个 run 在这个窗口内先后完成 → 合并成一条通知，减少对主会话的打断。 */
   notifyCoalesceMs: number;
+  /**
+   * 连续错误看门狗：整 run 从未成功过一次请求、又连续这么多次 provider 报错就提前收工；0 = 关闭。
+   * "auto"（默认）= 跟随 pi 的 retry.maxRetries + 2：pi 自己放弃前多留一次余量，既不会误杀正常重试，
+   * 也不必让用户手算。加载期读不到 pi 设置，"auto" 在 session_start 时由 resolveErrorStreakLimit() 落成数字。
+   */
+  errorStreakLimit: number | "auto";
+  /**
+   * 终局失败宽限（毫秒）：pi 已判定"不会再重试"却不退出时，等这么久再杀；0 = 不设宽限，只等 pi 自己退。
+   * 正常情况下 pi 在 agent_settled 后几百毫秒内退出，宽限只是 teardown 卡住时的兜底。
+   */
+  terminalGraceMs: number;
 }
 
 const MINUTE = 60_000;
+
+/** 终局失败宽限的默认秒数。单独成常量是为了让回退表达式不写成容易出错的 `默认/1000`。 */
+const TERMINAL_GRACE_DEFAULT_SECONDS = 10;
+
+/** pi 默认 retry.maxRetries=3。读不到 pi 设置（老版本 / 一次性宿主）时 "auto" 按这个算。 */
+export const PI_DEFAULT_MAX_RETRIES = 3;
 
 /** 内置默认值。单独成表是为了让"默认是什么"一眼可见，也方便自检脚本对照。 */
 export const DEFAULT_POLICY: Policy = {
@@ -47,6 +64,8 @@ export const DEFAULT_POLICY: Policy = {
   notifyIfRead: "skip",
   fleetShortcut: "ctrl+alt+d",
   notifyCoalesceMs: 300,
+  errorStreakLimit: "auto",
+  terminalGraceMs: TERMINAL_GRACE_DEFAULT_SECONDS * 1000,
 };
 
 /** 环境变量名集中在这里，文档与自检都引用这一张表。 */
@@ -59,6 +78,8 @@ export const ENV = {
   notifyIfRead: "PI_ACP_DELEGATE_NOTIFY_IF_READ",
   fleetShortcut: "PI_ACP_DELEGATE_FLEET_SHORTCUT",
   notifyCoalesce: "PI_ACP_DELEGATE_NOTIFY_COALESCE_MS",
+  errorStreak: "PI_ACP_DELEGATE_ERROR_STREAK",
+  terminalGrace: "PI_ACP_DELEGATE_TERMINAL_GRACE_SECONDS",
 } as const;
 
 /** 把环境变量里的"分钟"解析成毫秒。0/负数视为关闭（null）；非数字回退默认并告警。 */
@@ -81,6 +102,34 @@ function positiveInt(raw: string | undefined, name: string, fallback: number): n
     return fallback;
   }
   return n;
+}
+
+/** setTimeout 的毫秒上限（2^31−1，约 24.8 天）：超过它 Node 会告警并**立即触发**，配得过大反而变成立即杀。 */
+const MAX_TIMER_MS = 0x7fffffff;
+
+/**
+ * 连续错误阈值的解析：数字（≥0，0 = 关闭）或 "auto"（跟随 pi 的 retry.maxRetries + 2）。
+ * 非法值告警并回退 auto——回退到关闭会让用户以为看门狗在跑，比回退 auto 更糟。
+ */
+function parseErrorStreakLimit(raw: string | undefined, name: string): number | "auto" {
+  if (raw === undefined) return "auto";
+  const s = raw.trim().toLowerCase();
+  if (s === "auto") return "auto";
+  const n = Number(s);
+  if (Number.isInteger(n) && n >= 0) return n;
+  warn(`${name}=${JSON.stringify(raw)} 不是 ≥0 的整数或 auto，回退 auto`);
+  return "auto";
+}
+
+/** 非负整数秒（0 = 关闭）转毫秒，夹到 setTimeout 上限。非法值告警并回退，绝不抛错。 */
+function nonNegIntSeconds(raw: string | undefined, name: string, fallbackSeconds: number): number {
+  if (raw === undefined) return fallbackSeconds * 1000;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    warn(`${name}=${JSON.stringify(raw)} 不是 ≥0 的整数，回退默认 ${fallbackSeconds}`);
+    return fallbackSeconds * 1000;
+  }
+  return Math.min(n * 1000, MAX_TIMER_MS);
 }
 
 function warn(msg: string): void {
@@ -113,7 +162,23 @@ export function resolvePolicy(env: NodeJS.ProcessEnv = process.env): Policy {
         : Number.isFinite(Number(coalesce)) && Number(coalesce) >= 0
           ? Math.floor(Number(coalesce))
           : (warn(`${ENV.notifyCoalesce}=${JSON.stringify(coalesce)} 非法，回退 ${DEFAULT_POLICY.notifyCoalesceMs}`), DEFAULT_POLICY.notifyCoalesceMs),
+    errorStreakLimit: parseErrorStreakLimit(env[ENV.errorStreak], ENV.errorStreak),
+    terminalGraceMs: nonNegIntSeconds(env[ENV.terminalGrace], ENV.terminalGrace, TERMINAL_GRACE_DEFAULT_SECONDS),
   };
+}
+
+/**
+ * 把策略里的 "auto" 落成具体阈值。pi 的 retry.maxRetries 决定"连续多少条 error 之后 pi 才放弃"
+ * （默认 3 → 第 4 条后 willRetry=false），阈值取 maxRetries + 2：
+ *   - 严格大于 maxRetries + 1，绝不抢在 pi 的最后一次合法重试之前动手（误杀一次正常重试的代价远高于多等一轮）；
+ *   - 多出的第 2 次是余量——pi 关闭重试（enabled=false / maxRetries=0）时阈值是 2 而不是 1，
+ *     单次瞬时错误仍有机会被 pi 自己的下一轮救回来。
+ * 读不到 pi 设置时按 PI_DEFAULT_MAX_RETRIES 算。已是数字的策略原样返回。
+ */
+export function resolveErrorStreakLimit(limit: number | "auto", piMaxRetries: number | undefined): number {
+  if (limit !== "auto") return limit;
+  const n = typeof piMaxRetries === "number" && Number.isFinite(piMaxRetries) && piMaxRetries >= 0 ? Math.floor(piMaxRetries) : PI_DEFAULT_MAX_RETRIES;
+  return n + 2;
 }
 
 // ── 模型 / 思考等级解析 ─────────────────────────────────────────────────
